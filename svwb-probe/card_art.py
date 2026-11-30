@@ -35,59 +35,122 @@ def effect_text(value):
     return html.unescape(re.sub(r"<[^>]+>", "", value)).strip()
 
 
-def cached(cid):
-    if (CACHE/(str(cid)+".art.webp")).is_file() and (CACHE/(str(cid)+".log.webp")).is_file():
-        return True
+CARD_ART = (".art.webp", ".webp")
+BANNER_ART = (".log.webp", ".banner.webp")
+ROW_BANNER_ART = (".banner.webp", ".log.webp")
+BANNER_RATIO = 5
+ROW_BANNER_ZOOM = 1.55
+
+
+@lru_cache(maxsize=4096)
+def artwork_ids(cid):
+    """Use a variant's base art only when the card catalogue identifies both as the same card."""
+    import deck_reader
+
+    cid = int(cid)
+    meta = deck_reader.load_meta()
+    own = meta.get(str(cid)) or {}
+    identity = own.get("name"), own.get("class"), own.get("type")
+    options = [cid]
+    if identity[0]:
+        candidates = [cid - cid % 10]
+        if 70000000 <= cid < 80000000:
+            candidates.extend((cid - 60000000, cid - 60000000 - cid % 10))
+        for candidate in candidates:
+            entry = meta.get(str(candidate)) or {}
+            if candidate not in options and (entry.get("name"), entry.get("class"), entry.get("type")) == identity:
+                options.append(candidate)
+    return tuple(options)
+
+
+def base_banner_id(cid):
+    return artwork_ids(cid)[-1]
+
+
+@lru_cache(maxsize=4096)
+def _readable_art(path, stamp, length):
     try:
-        meta = json.loads((CACHE / (str(cid)+".json")).read_bytes())
-        return meta.get("art_version") == 2 and all(
-            (CACHE / (str(cid)+suffix)).is_file() for suffix in (".webp", ".banner.webp"))
-    except (OSError, ValueError):
+        with Image.open(path) as image:
+            image.load()
+        return True
+    except (OSError, ValueError, SyntaxError):
         return False
 
 
-def fetch_card(cid):
-    """Only public card IDs go to the official card site; no user configuration."""
+def artwork_path(cid, suffixes):
+    for candidate in artwork_ids(cid):
+        for suffix in suffixes:
+            path = CACHE / (str(candidate) + suffix)
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_size and _readable_art(path, stat.st_mtime_ns, stat.st_size):
+                return path
+    return None
+
+
+def fetch_card(cid, full=None):
+    """Download only public card artwork, with a base-art fallback for verified variants."""
+    import requests
+
     cid = int(cid)
     if not 10000000 <= cid <= 99999999:
         raise ValueError("Invalid card ID")
-    if cached(cid):
-        return
-    import requests
-    response = requests.get("https://shadowverse-wb.com/web/CardList/card",
-                            params={"card_id": cid}, headers={"Lang": "chs"}, timeout=18)
-    response.raise_for_status()
-    details = response.json()["data"]["card_details"][str(cid)]
-    common = details["common"]
-    if int(common["card_id"]) != cid:
-        raise ValueError("Card ID mismatch")
-    CACHE.mkdir(parents=True, exist_ok=True)
-    for kind, field, suffix in (("card", "card_image_hash", ".webp"),
-                                ("list", "card_banner_image_hash", ".banner.webp")):
-        digest = common[field]
-        if not re.fullmatch(r"[a-f0-9]{32}", digest):
-            raise ValueError("Invalid artwork identifier")
-        result = requests.get("https://shadowverse-wb.com/uploads/card_image/chs/" +
-                              kind + "/" + digest + ".png", timeout=20)
-        result.raise_for_status()
-        if len(result.content) > 8 * 1024 * 1024:
-            raise ValueError("Artwork exceeds limit")
-        with Image.open(BytesIO(result.content)) as source:
-            if source.width * source.height > 16_000_000:
-                raise ValueError("Artwork dimensions exceed limit")
-            image = source.convert("RGBA")
-            image.thumbnail((650, 900) if kind == "card" else (640, 120))
-            target = CACHE / (str(cid) + suffix)
-            temporary = target.with_suffix(suffix + ".tmp")
-            image.save(temporary, "WEBP", quality=88)
+    if full is False:
+        cid = base_banner_id(cid)
+    formats = (
+        ("card", "card_image_hash", ".webp", CARD_ART, (650, 900)),
+        ("list", "card_banner_image_hash", ".banner.webp", BANNER_ART, (640, 120)),
+    )
+    if full is not None:
+        formats = formats[:1] if full else formats[1:]
+    for candidate in artwork_ids(cid):
+        missing = [entry for entry in formats if not artwork_path(cid, entry[3])]
+        if not missing:
+            return
+        try:
+            response = requests.get("https://shadowverse-wb.com/web/CardList/card",
+                                    params={"card_id": candidate}, headers={"Lang": "chs"}, timeout=18)
+            response.raise_for_status()
+            details = response.json()["data"]["card_details"][str(candidate)]
+            common = details["common"]
+            if int(common["card_id"]) != candidate:
+                continue
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            continue
+
+        CACHE.mkdir(parents=True, exist_ok=True)
+        for kind, field, suffix, _, size in missing:
+            digest = common.get(field)
+            if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{32}", digest):
+                continue
+            try:
+                response = requests.get("https://shadowverse-wb.com/uploads/card_image/chs/" +
+                                        kind + "/" + digest + ".png", timeout=20)
+                response.raise_for_status()
+                if len(response.content) > 8 * 1024 * 1024:
+                    continue
+                with Image.open(BytesIO(response.content)) as source:
+                    if source.width * source.height > 16_000_000:
+                        continue
+                    image = source.convert("RGBA")
+                    image.thumbnail(size, Image.Resampling.LANCZOS)
+                target = CACHE / (str(cid) + suffix)
+                temporary = target.with_suffix(suffix + ".tmp")
+                image.save(temporary, "WEBP", lossless=True)
+                temporary.replace(target)
+            except (requests.RequestException, OSError, ValueError):
+                continue
+        if candidate == cid and full is not False:
+            # Metadata belongs only to the exact card. Store the gallery data independently.
+            target = CACHE / (str(cid) + ".json")
+            temporary = target.with_suffix(".tmp")
+            temporary.write_text(json.dumps(dict(common=common, evo=details.get("evo"),
+                                                 art_version=2), ensure_ascii=False), encoding="utf8")
             temporary.replace(target)
-    # Commit metadata last; incomplete downloads are never treated as complete.
-    target = CACHE / (str(cid) + ".json")
-    temporary = target.with_suffix(".tmp")
-    temporary.write_text(json.dumps(dict(common=common, evo=details.get("evo"),
-                                         art_version=2, source="https://shadowverse-wb.com/chs/deck/cardslist/card/?card_id=" + str(cid)),
-                                    ensure_ascii=False), encoding="utf8")
-    temporary.replace(target)
+    if any(not artwork_path(cid, entry[3]) for entry in formats):
+        raise OSError("Requested card art unavailable")
 
 
 class ArtManager:
@@ -98,57 +161,108 @@ class ArtManager:
         self.images = OrderedDict()
         self.tip, self.tip_image = None, None
         self.current, self.hover_row, self.timer = None, None, None
+        self.tip_content = "effect"
         self.closed = False
         self.streaming = False
+        self._outside_since = None
+        self.lore_pending, self.lore_failed = set(), {}
+        self.lore_events = queue.Queue()
         self.tick = self.root.after(100, self._pump)
 
     def ensure(self, cid, full=False):
-        if not full and ((CACHE/(str(cid)+".log.webp")).is_file()
-                         or (CACHE/(str(cid)+".banner.webp")).is_file()):
+        if not full:
+            cid = base_banner_id(cid)
+        if artwork_path(cid, CARD_ART if full else BANNER_ART):
             return
-        if cached(cid) or cid in self.pending or time.monotonic() < self.failed.get(cid, 0):
+        key = (cid, full)
+        if key in self.pending or time.monotonic() < self.failed.get(key, 0):
             return
-        self.pending.add(cid)
+        self.pending.add(key)
         def job():
             if self.closed:
                 return
             try:
-                fetch_card(cid)
-                self.events.put((cid, True))
+                fetch_card(cid, full=full)
+                self.events.put((key, True))
             except Exception:
-                self.events.put((cid, False))
+                self.events.put((key, False))
         JOBS.put(job)
+
+    def ensure_lore(self,cid):
+        import card_lore
+        if card_lore.details(CACHE,cid) is not None:
+            return
+        if cid in self.lore_pending or time.monotonic()<self.lore_failed.get(cid,0):
+            return
+        self.lore_pending.add(cid)
+        def job():
+            if self.closed:return
+            try:
+                card_lore.fetch(CACHE,cid);self.lore_events.put((cid,True))
+            except Exception:
+                self.lore_events.put((cid,False))
+        JOBS.put(job)
+
+    def refresh_tip(self):
+        if self.current is not None and self.tip and self.tip.winfo_exists():
+            self._fill_tip(self.current)
+            self._position_tip(self.hover_row)
 
     def _pump(self):
         if self.closed:
             return
-        while not self.events.empty():
-            cid, ok = self.events.get_nowait()
-            self.pending.discard(cid)
-            if not ok:
-                self.failed[cid] = time.monotonic() + 120
-            for row in self.rows.get(cid, ()):
-                if row.winfo_exists():
-                    row.paint()
-            if self.current == cid and self.tip and self.tip.winfo_exists():
-                self._fill_tip(cid)
-                self._position_tip(self.hover_row)
         self.tick = self.root.after(100, self._pump)
+        if self.current is not None:
+            self._check_leave()
+        while not self.events.empty():
+            key, ok = self.events.get_nowait()
+            cid, full = key
+            self.pending.discard(key)
+            if not ok:
+                self.failed[key] = time.monotonic() + 120
+            if not full:
+                for row in self.rows.get(cid, ()):
+                    if row.winfo_exists():
+                        row.paint()
+            current = self.current
+            if current is None:
+                continue
+            if (full and current == cid) or (
+                    not full and base_banner_id(current) == cid and (current, True) not in self.pending):
+                self.refresh_tip()
+        while not self.lore_events.empty():
+            cid,ok=self.lore_events.get_nowait()
+            self.lore_pending.discard(cid)
+            if not ok:self.lore_failed[cid]=time.monotonic()+15
+            if self.current==cid:self.refresh_tip()
 
-    def banner(self, cid, width, height, grey):
-        key = (cid, width, height, grey)
+    def banner(self, path, width, height, grey, *, right_edge=None):
+        key = (path, width, height, grey, right_edge)
         if key in self.images:
             self.images.move_to_end(key)
             return self.images[key]
-        native = CACHE/(str(cid)+".log.webp")
-        path = native if native.is_file() else CACHE/(str(cid)+".banner.webp")
-        if not path.is_file():
-            return None
-        with Image.open(path) as source:
-            art = ImageOps.fit(source.convert("RGBA"), (width, height),
-                               method=Image.Resampling.LANCZOS)
-            image = Image.new("RGB", (width,height), "#9aa0a6" if grey else "#171c25")
-            image.paste(art, mask=art.getchannel("A"))
+        try:
+            with Image.open(path) as source:
+                art = source.convert("RGBA")
+                target_width = min(width, round(height * BANNER_RATIO * ROW_BANNER_ZOOM))
+                target_height = round(target_width / BANNER_RATIO)
+                if path.name.endswith(".log.webp") and art.size == (384, 96):
+                    # This cache stores the 5:1 composition squeezed into a 4:1 texture.
+                    art = art.resize((target_width, target_height), Image.Resampling.LANCZOS)
+                else:
+                    art = ImageOps.contain(art, (target_width, target_height),
+                                           method=Image.Resampling.LANCZOS)
+                if art.height > height:
+                    top = (art.height - height) // 2
+                    art = art.crop((0, top, art.width, top + height))
+        except (OSError, ValueError):
+            return None  # Keep the card name visible if its cached banner is damaged.
+        image = Image.new("RGB", (width,height), "#9aa0a6" if grey else "#171c25")
+        # The artwork ends exactly where the numbers box begins.
+        art_right = right_edge
+        if art_right is None:
+            art_right = width - min(44, width // 8, width - art.width)
+        image.paste(art, (art_right - art.width, (height - art.height) // 2), art)
         # Darker below the name, more visible artwork toward the right edge.
         shade = Image.new("RGB", image.size, "#9aa0a6" if grey else "#12161d")
         mask = Image.new("L", image.size)
@@ -174,45 +288,44 @@ class ArtManager:
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        self.root.after(100, self._check_leave)
-
     def _check_leave(self):
-        if self.closed:
+        if self.closed or self.current is None:
             return
         x, y = self.root.winfo_pointerxy()
         def inside(w):
-            return (w and w.winfo_exists() and w.winfo_rootx() <= x < w.winfo_rootx()+w.winfo_width()
+            return (w and w.winfo_exists() and w.winfo_ismapped() and w.winfo_rootx() <= x < w.winfo_rootx()+w.winfo_width()
                     and w.winfo_rooty() <= y < w.winfo_rooty()+w.winfo_height())
-        if not inside(self.hover_row) and not inside(self.tip):
+        if inside(self.hover_row) or inside(self.tip):
+            self._outside_since = None
+        elif self._outside_since is None:
+            self._outside_since = time.monotonic()
+        elif time.monotonic() - self._outside_since >= 0.35:
             self.hide()
 
     def show(self, row):
         self.timer = None
         if self.closed or not row.winfo_exists() or self.tracker.options.get("locked"):
             return
-        self.hide()
+        if self.current != row.cid:
+            self.tip_content = "effect"
         self.current, self.hover_row = row.cid, row
-        self.effect_offset = 0
-        self.tip = tk.Toplevel(self.root)
-        self.tip.withdraw()
-        self.tip.title("卡牌详情")
-        self.tip.overrideredirect(True)
-        self.tip.attributes("-topmost", True)
-        self.tip.configure(bg="#161b24", padx=0, pady=0)
-        if not self.streaming:
-            self.tip.attributes("-transparentcolor", KEY)
-        else:
-            # 直播模式：不用透明色，让 OBS / 录屏直接采集到提示窗
-            try:
-                import stream_settings
-                stream_settings.capture_style(self.tip)
-            except Exception:
-                pass
-        self.tip.bind("<Leave>", lambda e: self.root.after(100, self._check_leave))
-        self.ensure(row.cid, full=True)
+        self._outside_since = None
+        if self.tip is None or not self.tip.winfo_exists():
+            self.tip = tk.Toplevel(self.root,class_="SvwbCardDetails")
+            self.tip.withdraw()
+            self.tip.title("影之诗 · 卡牌详情")
+            self.tip.overrideredirect(True)
+            self.tip.attributes("-topmost", True)
+            self.tip.configure(bg="#c9a86a",padx=1,pady=1)
+            self.tip.protocol("WM_DELETE_WINDOW",self.hide)
+        self.ensure(row.cid,full=True)
         self._fill_tip(row.cid)
         self._position_tip(row)
         self.tip.deiconify()
+        self.tip.update_idletasks()
+        if self.streaming:
+            import stream_settings
+            stream_settings.capture_style(self.tip)
 
     def _position_tip(self, row):
         if not self.tip or not row or not row.winfo_exists():
@@ -241,57 +354,138 @@ class ArtManager:
         self.tip.geometry("%+d%+d" % (x, y))
 
     def _fill_tip(self, cid):
-        for widget in self.tip.winfo_children():
-            widget.destroy()
-        import deck_reader
-        meta=deck_reader.load_meta().get(str(cid),{})
-        body=tk.Frame(self.tip,bg="#161b24",padx=16,pady=16)
+        for widget in self.tip.winfo_children():widget.destroy()
+        import deck_reader,card_lore
+        meta=dict(deck_reader.load_meta().get(str(cid),{}))
+        official=card_lore.details(CACHE,cid)
+        common=official.get("common",{}) if official else {}
+        for key in ("name","cost","type","atk","life"):
+            if key in common:meta[key]=common[key]
+        skill=effect_text(common.get("skill_text") or meta.get("skill")) or "暂无效果文字"
+        scale=max(.75,min(3.0,self.root.winfo_fpixels("1i")/96.0))
+        scale=min(scale,max(.75,(self.root.winfo_screenheight()-90)/740))
+        body=tk.Frame(self.tip,bg="#161b24",padx=round(14*scale),pady=round(12*scale))
         body.pack()
-        native=CACHE/(str(cid)+".art.webp")
-        path=native if native.is_file() else CACHE/(str(cid)+".webp")
-        meta=dict(meta,_native_art=native.is_file())
-        if path.is_file() and cached(cid):
-            with Image.open(path) as source:
-                image=source.convert("RGBA")
-            image,_=hover_image(image,meta)
-            self.tip_image=ImageTk.PhotoImage(image,master=self.root)
-            tk.Label(body,image=self.tip_image,bg="#161b24",bd=0,padx=0,pady=0).pack()
-        else:
-            self.tip_image=None
-            tk.Label(body,text="卡图加载中…" if cid in self.pending else "卡图暂不可用",
-                     bg="#161b24",fg="#efe9dc",width=30,height=7).pack()
-        skill=effect_text(meta.get("skill")) or "暂无效果文字"
-        rules=tk.Frame(body,bg="#161b24",width=388,height=310)
-        rules.pack(fill="x")
-        rules.pack_propagate(False)
-        text=tk.Text(rules,width=1,height=7,wrap="word",bg="#161b24",fg="#efe9dc",
+        width=round(360*scale)
+        from ui_theme import divider
+        loading = (cid, True) in self.pending
+        path = artwork_path(cid, CARD_ART if loading else CARD_ART + BANNER_ART)
+        native = path is not None and path.name.endswith(".art.webp")
+        self.tip_image=None;art_height=round(150*scale)
+        if path is not None:
+            try:
+                with Image.open(path) as source:image=source.convert("RGBA")
+                image,_=hover_image(image,dict(meta,_native_art=native),scale=scale)
+                art_height=image.height
+                self.tip_image=ImageTk.PhotoImage(image,master=self.root)
+                tk.Label(body,image=self.tip_image,bg="#161b24",bd=0,padx=0,pady=0).pack()
+            except (OSError,ValueError):pass
+        if self.tip_image is not None and native and meta.get("type")==1:
+            tk.Label(body,text="%s / %s"%(meta.get("atk","?"),meta.get("life","?")),
+                     bg="#161b24",fg="#d6c49c",font=("Microsoft YaHei UI",10,"bold")).pack(pady=(4,0))
+        if self.tip_image is None:
+            tk.Label(body,text="正在加载中…" if loading else "卡图暂不可用",
+                     bg="#161b24",fg="#aeb9c4",width=28,height=5).pack()
+        lore_enabled = self.tracker.options.get("show_lore", False)
+        switch = None
+        if lore_enabled:
+            switch = tk.Button(body, bg="#2a3341", fg="#e8d6aa", relief="flat", bd=0,
+                               activebackground="#35342e", activeforeground="#fff0ca",
+                               padx=10, pady=4, font=("Microsoft YaHei UI", 9),
+                               cursor="hand2")
+            switch.pack(pady=(max(4, round(5*scale)), 0))
+        divider(body).pack(fill="x",pady=(round(8*scale),round(5*scale)))
+        rules=tk.Frame(body,bg="#161b24",width=width,height=round(100*scale))
+        rules.pack(fill="x");rules.pack_propagate(False)
+        text=tk.Text(rules,width=1,height=1,wrap="char",bg="#161b24",fg="#efe9dc",
                      font=("Microsoft YaHei UI",10),relief="flat",bd=0,cursor="arrow",
-                     highlightthickness=0,padx=0,pady=8)
-        text.insert("1.0",skill);text.configure(state="disabled");text.pack(fill="both",expand=True)
-        text.bind("<Leave>",lambda e:self.root.after(100,self._check_leave))
-        self.effect_widget=text
+                     highlightthickness=0,padx=2,pady=4,spacing1=2,spacing3=4)
+        scroll=tk.Canvas(rules,width=max(8,round(8*scale)),bg="#161b24",bd=0,highlightthickness=0)
+        scroll.pack(side="right",fill="y")
+        def thumb(first,last):
+            scroll.delete("thumb")
+            if float(last)-float(first)<.999:
+                h=max(1,scroll.winfo_height())
+                scroll.create_rectangle(2,h*float(first),max(3,scroll.winfo_width()-2),
+                                        max(h*float(first)+8,h*float(last)),
+                                        fill="#74664c",outline="",tags="thumb")
+        text.configure(yscrollcommand=thumb)
+        scroll.bind("<Configure>",lambda event:thumb(*text.yview()))
+        def scroll_to(event):text.yview_moveto(max(0,min(1,event.y/max(1,scroll.winfo_height()))))
+        scroll.bind("<Button-1>",scroll_to);scroll.bind("<B1-Motion>",scroll_to)
+        text.pack(side="left",fill="both",expand=True)
+        text.tag_configure("heading",foreground="#d9bf85",font=("Microsoft YaHei UI",9,"bold"),spacing3=5)
+        text.tag_configure("lore",foreground="#bfc7d1",spacing1=3,spacing3=6)
+        self.effect_widget = text
+        source = None
+        if lore_enabled:
+            source = tk.Label(body, text="背景故事来源：影之诗官方网站", bg="#161b24",
+                              fg="#8d9aa9", font=("Microsoft YaHei UI", 8))
+        import tkinter.font as tkfont
+        font = tkfont.Font(font=text.cget("font"))
+        pixel_width = width - max(8, round(8*scale)) - 12
+        available = max(90, self.root.winfo_screenheight() - art_height - round(220*scale))
 
+        def render_text():
+            lore = lore_enabled and self.tip_content == "lore"
+            content = skill
+            if switch is not None:
+                switch.configure(text="查看卡牌效果" if lore else "查看背景故事")
+            if lore:
+                self.ensure_lore(cid)
+                if official is not None:
+                    content = effect_text(common.get("flavour_text")) or "这张卡暂无官方背景故事。"
+                elif cid in self.lore_pending:
+                    content = "正在读取官方背景故事…"
+                else:
+                    content = "背景故事暂时无法加载，稍后悬浮可重试。"
+                source.pack(anchor="w", pady=(6, 0))
+            elif source is not None:
+                source.pack_forget()
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            heading = "背景故事" if lore else "卡牌效果"
+            text.insert("end", heading + "\n", "heading")
+            text.insert("end", content, "lore" if lore else ())
+            text.configure(state="disabled")
+            text.yview_moveto(0)
+
+            lines = 1
+            for line in content.split("\n"):
+                if not line:
+                    lines += 1
+                while line:
+                    lo, hi = 1, len(line)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if font.measure(line[:mid]) <= pixel_width:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    line = line[lo:]
+                    lines += 1
+            line_height = font.metrics("linespace") + 6
+            rules.configure(height=min(available, max(round(80*scale), lines*line_height + 12)))
+
+        if switch is not None:
+            def toggle():
+                self.tip_content = "effect" if self.tip_content == "lore" else "lore"
+                render_text()
+                self._position_tip(self.hover_row)
+            switch.configure(command=toggle)
+        render_text()
 
     def set_streaming(self, enabled):
-        """控制台直播模式变化：悬停卡图/效果提示窗跟随切换可录 / 透明样式。"""
-        self.streaming = bool(enabled)
-        try:
-            if self.tip is not None and self.tip.winfo_exists():
-                if self.streaming:
-                    self.tip.attributes("-transparentcolor", "")
-                    import stream_settings
-                    stream_settings.capture_style(self.tip)
-                else:
-                    self.tip.attributes("-transparentcolor", KEY)
-        except Exception:
-            pass
+        self.streaming=bool(enabled)
+        if self.streaming and self.tip is not None and self.tip.winfo_exists():
+            import stream_settings
+            stream_settings.capture_style(self.tip)
 
     def hide(self):
-        self.current = None
-        if self.tip:
-            self.tip.destroy()
-            self.tip = None
-        self.tip_image = None
+        self.current=None
+        self.tip_content = "effect"
+        self._outside_since=None
+        if self.tip and self.tip.winfo_exists():self.tip.withdraw()
 
     def clear_rows(self):
         self.hide()
@@ -299,7 +493,6 @@ class ArtManager:
             self.root.after_cancel(self.timer)
             self.timer = None
         self.hover_row = None
-        self.rows.clear()
         # 保留 self.images（行背景图缓存）：整窗重建时直接复用，
         # 否则每行都要重新合成一次图，逐行出现就是用户看到的「闪烁」。
 
@@ -307,70 +500,148 @@ class ArtManager:
         self.closed = True
         self.root.after_cancel(self.tick)
         self.clear_rows()
+        if self.tip and self.tip.winfo_exists():self.tip.destroy()
+        self.tip=self.tip_image=None
 
 
 class CardRow(tk.Canvas):
-    def __init__(self, manager, parent, cid, qty, meta, section, font, bold_font, color, rarity):
+    def __init__(self, manager, parent, cid, qty, meta, section, font, bold_font, color, rarity,
+                 probability=None):
         self.manager, self.cid, self.qty, self.meta = manager, int(cid), qty, meta
         self.section, self.text_font, self.bold_font, self.color = section, font, bold_font, color
-        self.row_height = max(30, font.metrics("linespace") + 10)
-        super().__init__(parent, height=self.row_height, bg="#171c25", highlightthickness=2,
+        self.probability = probability
+        row_height = max(30, font.metrics("linespace") + 10)
+        super().__init__(parent, height=row_height, bg="#171c25", highlightthickness=2,
                          highlightbackground=rarity, bd=0, cursor="arrow")
         self.pack(fill="x", pady=1)
         self.photo = None
         self.bind("<Configure>", lambda e: self.paint())
         self.bind("<Enter>", lambda e: manager.enter(self), add="+")
         self.bind("<Leave>", lambda e: manager.leave(self), add="+")
-        manager.rows.setdefault(self.cid, []).append(self)
+        manager.rows.setdefault(base_banner_id(self.cid), []).append(self)
         manager.ensure(self.cid)
 
     def config(self, cnf=None, **kwargs):
+        repaint = False
         if "text" in kwargs:
-            self.qty = kwargs.pop("text")
-            self.paint()
+            value = kwargs.pop("text")
+            repaint = repaint or str(value) != str(self.qty)
+            self.qty = value
+        if "probability" in kwargs:
+            value = kwargs.pop("probability")
+            repaint = repaint or value != self.probability
+            self.probability = value
         if cnf or kwargs:
             super().config(cnf, **kwargs)
+        if repaint:
+            self.paint()
 
     def paint(self):
         if not self.winfo_exists():
             return
-        width, height = max(80, self.winfo_width()), self.row_height
+        inset = self.winfo_pixels(self.cget("highlightthickness"))
+        width = self.winfo_width() - 2 * inset
+        height = self.winfo_height() - 2 * inset
+        if width < 80 or height < 12:
+            return
+        banner_path = artwork_path(base_banner_id(self.cid), ROW_BANNER_ART)
         self.delete("all")
         played = self.section == "played"
-        surface = "#9aa0a6" if played else "#171c25"
-        foreground = "#1b2229" if played else "white"
-        background = self.manager.banner(self.cid, width, height, played)
-        image = background.copy() if background else Image.new("RGB",(width,height),surface)
+        surface = "#a6adb5" if played else "#171c25"
+        foreground = "#161c24" if played else "#f3f0e8"
+        image = Image.new("RGB", (width, height), surface)
         draw = ImageDraw.Draw(image)
-        pixels = max(11, round(abs(self.text_font.actual("size")) *
-                               self.winfo_fpixels("1i") / 72))
-        font, bold = ui_font(pixels), ui_font(pixels,True)
-        draw.rectangle((3,3,29,height-4), fill=self.color)
-        draw.text((16,height/2),str(self.meta.get("cost",0)),font=bold,fill="#111111",anchor="mm")
-        typ = {1:"随从",2:"护符",3:"护符",4:"法术"}.get(self.meta.get("type"),"")
+        size = self.text_font.actual("size")
+        pixels = min(height - 8, max(11, round(abs(size) * (self.winfo_fpixels("1i") / 72 if size > 0 else 1))))
+        font, bold = ui_font(pixels), ui_font(pixels, True)
+        cost = str(self.meta.get("cost", 0))
+        cost_width = max(24, round(draw.textlength("20", font=bold)) + 10)
+        kind = {1: "随从", 2: "护符", 3: "护符", 4: "法术"}.get(self.meta.get("type"))
         quantity = str(self.qty).strip()
-        show_quantity = quantity not in ("", "0", "1")
-        if show_quantity:
-            draw.rectangle((width-30,3,width-4,height-4),fill=surface,outline="#657063")
-            draw.text((width-17,height/2),quantity,font=font,
-                      fill=foreground if played else "#ebd7ab",anchor="mm")
-        type_right = width-35 if show_quantity else width-8
-        draw.text((type_right,height/2),typ,font=font,
-                  fill=foreground if played else "#c0b69e",anchor="rm")
-        name_limit = type_right-int(draw.textlength(typ,font=font))-8
-        name = self.meta.get("name","#%s"%self.cid)
-        while name and draw.textlength(name,font=font)>max(10,name_limit-35):
-            name = name[:-2]+"…" if len(name)>2 else ""
-        # Rasterize over the actual artwork, preventing Windows/Tk text
-        # antialiasing from producing opaque grey rectangles behind glyphs.
-        # Played cards keep their artwork, with a grey name background and
-        # dark text. The same card in deck/hand retains the deep background.
-        name_width=min(name_limit,35+int(draw.textlength(name,font=font))+4)
-        draw.rectangle((31,0,max(31,name_width),height),fill=surface)
-        draw.text((35,height/2),name,font=font,fill=foreground,anchor="lm",
-                  stroke_width=0 if played else 1,stroke_fill="#090d12")
-        self.photo = ImageTk.PhotoImage(image,master=self.manager.root)
-        self.create_image(0,0,image=self.photo,anchor="nw")
+        count = f"×{quantity}" if quantity not in ("", "0", "1") else ""
+        probability = str(self.probability) if self.section == "deck" and self.probability is not None else ""
+        info_size = max(10, pixels - 2)
+        stat_right = width - 4
+        padding = 4
+        while True:
+            info_font = ui_font(info_size, True)
+            count_width = round(draw.textlength("×99", font=info_font)) if count or probability else 0
+            rate_width = round(draw.textlength("99.9%", font=info_font)) if probability else 0
+            kind_width = round(draw.textlength("护符", font=info_font))
+            gap = max(3, min(7, round(info_size / 4)))
+            stat_left = stat_right - count_width - rate_width - gap - 2*padding
+            if info_size <= 10 or stat_left - kind_width >= cost_width + 88:
+                break
+            info_size -= 1
+
+        box = None
+        pieces = []
+        if (count or probability) and stat_left >= 0:
+            right, center = stat_right - padding, height / 2
+            if probability:
+                position = right, center
+                bounds = draw.textbbox(position, probability, font=info_font, anchor="rm")
+                pieces.append((position, probability, info_font, "#e0efff", bounds))
+                right = bounds[0] - gap
+            if count:
+                count_font = info_font
+                count_pixels = draw.textlength(count, font=info_font)
+                if probability and count_pixels > count_width:
+                    count_font = ui_font(max(7, int(info_size * count_width / count_pixels)), True)
+                position = right, center
+                bounds = draw.textbbox(position, count, font=count_font, anchor="rm")
+                pieces.append((position, count, count_font, "#fff1d3", bounds))
+            top = 0 if probability else max(1, min(item[4][1] for item in pieces) - 2)
+            bottom = height - 1 if probability else min(height - 2, max(item[4][3] for item in pieces) + 2)
+            box = (min(item[4][0] for item in pieces) - padding, top, stat_right, bottom)
+        self.probability_box = box if probability else None
+
+        art_edge = max(0, int(box[0])) if box else None
+        if banner_path is not None and art_edge != 0:
+            background = self.manager.banner(banner_path, width, height, played, right_edge=art_edge)
+            if background is not None:
+                image.paste(background, (0, 0))
+        draw.rectangle((3, 3, cost_width + 3, height - 4), fill=self.color)
+        draw.text((3 + cost_width / 2, height / 2), cost, font=bold, fill="#111111", anchor="mm")
+
+        stroke_fill = "#e1e5e9" if played else "#11161f"
+        kind_right = stat_left - 8
+        if kind:
+            draw.text((kind_right, height / 2), kind, font=info_font,
+                      fill=foreground, anchor="rm", stroke_width=1, stroke_fill=stroke_fill)
+
+        if box:
+            draw.rectangle(box, fill="#24384d", outline="#778599")
+            if len(pieces) == 2:
+                probability_left = pieces[0][4][0]
+                count_right = pieces[1][4][2]
+                divider_x = round((count_right + probability_left) / 2)
+                draw.line((divider_x, box[1] + 1, divider_x, box[3] - 1), fill="#778599")
+            for point, text, text_font, color, _ in pieces:
+                draw.text(point, text, font=text_font, fill=color, anchor="rm")
+
+        x = cost_width + 9
+        name_space = max(0, kind_right - kind_width - x - 7)
+        name = self.meta.get("name") or f"#{self.cid}"
+        if draw.textlength(name, font=font) > name_space:
+            while name and draw.textlength(name + "…", font=font) > name_space:
+                name = name[:-1]
+            name = name + "…" if name else ""
+        if name:
+            draw.text((x, height / 2), name, font=font, fill=foreground, anchor="lm",
+                      stroke_width=max(1, round(pixels / 11)),
+                      stroke_fill=stroke_fill)
+        self.photo = ImageTk.PhotoImage(image, master=self.manager.root)
+        self.create_image(inset, inset, image=self.photo, anchor="nw")
+
+    def destroy(self):
+        key = base_banner_id(self.cid)
+        rows = self.manager.rows.get(key, [])
+        if self in rows:
+            rows.remove(self)
+            if not rows:
+                self.manager.rows.pop(key, None)
+        super().destroy()
 
 
 @lru_cache(maxsize=32)
@@ -379,31 +650,12 @@ def ui_font(size, bold=False):
                               else "C:/Windows/Fonts/msyh.ttc", size)
 
 
-def hover_image(image,meta,offset=0):
-    """Rectangular illustration above the rules, in a single dark popup."""
-    source_width,source_height=image.size
-    illustration=image if meta.get("_native_art") else image.crop(
-        (round(source_width*.12),round(source_height*.22),
-         round(source_width*.88),round(source_height*.85)))
-    # Game textures are stored square for the GPU but displayed at 848:1024.
-    # Normalize that layout once; then contain the complete artwork without crop.
-    if meta.get("_native_art") and abs(illustration.width/illustration.height-1)<.01:
-        illustration=illustration.resize((round(illustration.height*848/1024),
-                                          illustration.height),Image.Resampling.LANCZOS)
-    image=ImageOps.contain(illustration,(270,300),
-                          method=Image.Resampling.LANCZOS).convert("RGBA")
-    width,height=image.size
-    overlay=Image.new("RGBA",image.size);draw=ImageDraw.Draw(overlay)
-    for y in range(70):
-        draw.line((0,y,width,y),fill=(9,13,19,max(0,220-y*4)))
-    font=ui_font(18,True);name=meta.get("name","")
-    while name and font.getlength(name)>width-55:
-        name=name[:-2]+"…" if len(name)>2 else ""
-    draw.text((12,12),name,font=font,fill="#fff6e8",stroke_width=1,stroke_fill="#090d13")
-    draw.text((width-14,11),str(meta.get("cost","?")),font=ui_font(24,True),
-              fill="#e6d2a9",anchor="rt",stroke_width=1,stroke_fill="#090d13")
-    if meta.get("type")==1:
-        draw.text((width-12,height-10),"%s / %s"%(meta.get("atk","?"),meta.get("life","?")),
-                  font=ui_font(16,True),fill="#f1dfbc",anchor="rs",
-                  stroke_width=1,stroke_fill="#090d13")
-    return Image.alpha_composite(image,overlay),0
+def hover_image(image,meta,offset=0,scale=1.0):
+    """Contain the source as-is; never squeeze axes or crop a card into a square."""
+    image=image.convert("RGBA")
+    if not meta.get("_native_art"):
+        bounds=image.getchannel("A").getbbox()
+        if bounds:image=image.crop(bounds)
+    image=ImageOps.contain(image,(max(1,round(270*scale)),max(1,round(330*scale))),
+                          method=Image.Resampling.LANCZOS)
+    return image,0

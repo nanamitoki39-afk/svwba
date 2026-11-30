@@ -45,6 +45,7 @@ MEM_COMMIT = 0x1000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
 MEM_PRIVATE = 0x20000
+MEM_MAPPED = 0x40000
 
 k32.OpenProcess.restype = W.HANDLE
 k32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
@@ -105,7 +106,7 @@ def _workingset(pid):
 
 
 def _can_open(pid):
-    """能否以读写权限打开该进程（MuMu 服务/受保护进程会拒绝）。"""
+    """能否以查询和只读权限打开进程。"""
     try:
         h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
                             False, int(pid))
@@ -135,19 +136,59 @@ def has_game_module(pid):
     if not h:
         return False
     try:
-        modules = (C.c_void_p * 2048)()
-        needed = W.DWORD()
         psapi.EnumProcessModulesEx.argtypes = (W.HANDLE, C.c_void_p, W.DWORD, C.POINTER(W.DWORD), W.DWORD)
         psapi.GetModuleBaseNameW.argtypes = (W.HANDLE, C.c_void_p, W.LPWSTR, W.DWORD)
-        if not psapi.EnumProcessModulesEx(h, modules, C.sizeof(modules), C.byref(needed), 3):
-            return False
-        for module in modules[:min(len(modules), needed.value // C.sizeof(C.c_void_p))]:
-            name = C.create_unicode_buffer(260)
-            if psapi.GetModuleBaseNameW(h, module, name, len(name)) and name.value.lower() == "gameassembly.dll":
-                return True
+        # Retry alternate module filters; these do not bypass access/bitness restrictions.
+        for flags in (3, 1, 2):
+            modules = (C.c_void_p * 2048)()
+            needed = W.DWORD()
+            if not psapi.EnumProcessModulesEx(h, modules, C.sizeof(modules), C.byref(needed), flags):
+                continue
+            count = min(len(modules), needed.value // C.sizeof(C.c_void_p))
+            for module in modules[:count]:
+                name = C.create_unicode_buffer(260)
+                if psapi.GetModuleBaseNameW(h, module, name, len(name)) and name.value.lower() == "gameassembly.dll":
+                    return True
         return False
     finally:
         k32.CloseHandle(h)
+
+
+def module_names(pid, limit=8):
+    """诊断用：列出进程里前几个模块名（找不到 GameAssembly.dll 时排错）。"""
+    h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
+    if not h:
+        return ["<OpenProcess 失败 err=%d>" % C.get_last_error()]
+    out = []
+    names_found = 0
+    try:
+        psapi.EnumProcessModulesEx.argtypes = (W.HANDLE, C.c_void_p, W.DWORD, C.POINTER(W.DWORD), W.DWORD)
+        psapi.GetModuleBaseNameW.argtypes = (W.HANDLE, C.c_void_p, W.LPWSTR, W.DWORD)
+        for flags in (3, 1, 2):
+            modules = (C.c_void_p * 2048)()
+            needed = W.DWORD()
+            if not psapi.EnumProcessModulesEx(h, modules, C.sizeof(modules), C.byref(needed), flags):
+                out.append("<EnumProcessModulesEx flags=%d 失败 err=%d>" % (flags, C.get_last_error()))
+                continue
+            count = min(len(modules), needed.value // C.sizeof(C.c_void_p))
+            for module in modules[:count]:
+                name = C.create_unicode_buffer(260)
+                if psapi.GetModuleBaseNameW(h, module, name, len(name)):
+                    n = name.value
+                    if n.lower().endswith((".dll", ".exe")):
+                        out.append("[%d]%s" % (flags, n))
+                        names_found += 1
+                if len(out) >= limit * 3:
+                    break
+            if names_found:
+                break
+        return out[:limit]
+    finally:
+        k32.CloseHandle(h)
+
+
+# 找进程时的诊断记录（读不到模块列表等情况写这里）
+_DIAG = []
 
 
 def find_game_pid(preferred_pid=None):
@@ -162,14 +203,14 @@ def find_game_pid(preferred_pid=None):
     修正：
       1) 只拿**文件名**匹配（不看路径）
       2) 排除 crash / reporter / unicrash 等辅助进程
-      3) 要求工作集 > 200MB（游戏实测 700MB+，辅助进程都远小于此）
+      3) 已验证 GameAssembly.dll 的客户端不以工作集大小排除
       4) 优先国际服客户端，同类候选取工作集最大的
     """
     SKIP = ("launcher", "crashpad", "crash", "reporter", "unicrash",
             "handler", "service", "healthd", "backend", "plugin", "uninstall",
             "update", "setup", "helper", "nxmain", "nxservice", "headless",
             "vmm", "remote", "emulator", "nexus", "healthd")
-    MIN_WS = 200 * 1048576          # 200 MB
+    _DIAG.clear()  # Only retain this scan, never accumulate on every poll.
     cands = []
     foreground_pid = W.DWORD()
     user32 = C.windll.user32
@@ -189,11 +230,21 @@ def find_game_pid(preferred_pid=None):
         if not _is_game_image(p):
             continue
         ws = _workingset(pid)
-        if ws < MIN_WS:
-            continue
         # 权限检查：MuMu 服务/受保护进程 OpenProcess 会失败（frida err=5），跳过
-        if not _can_open(pid) or not has_game_module(pid):
+        if not _can_open(pid):
+            _DIAG.append("pid=%d %s 查询/只读权限不足或进程已退出（err=%d）"
+                         % (pid, base, C.get_last_error()))
             continue
+        # GameAssembly.dll 检查：失败时不直接放弃，大工作集进程仍算候选
+        # （EnumProcessModulesEx 对 32 位/受保护进程可能拿不到模块列表，
+        #   但 frida 明明能 attach —— 这里放过，由后续 attach 验证）
+        if not has_game_module(pid):
+            if ws < 500 * 1048576:
+                _DIAG.append("pid=%d %s 未确认 GameAssembly.dll，工作集%dMB；未采用未验证候选"
+                             % (pid, base, ws // 1048576))
+                continue
+            _DIAG.append("pid=%d %s 工作集%dMB 但读不到模块列表（降级接受）"
+                         % (pid, base, ws // 1048576))
         international = base in ("shadowversewb.exe", "shadowverseworldsbeyond.exe")
         cands.append((pid == foreground_pid.value, pid == preferred_pid, international, ws, pid, p))
     if not cands:
@@ -210,15 +261,24 @@ def open_proc(pid):
     return h
 
 
-def regions(h, private_only=False):
+def regions(h, private_only=False, *, mapped_name=None):
     out, addr, mbi = [], 0, MEMORY_BASIC_INFORMATION()
+    if mapped_name:
+        name_buffer = C.create_unicode_buffer(1024)
+        get_name = psapi.GetMappedFileNameW
+        get_name.argtypes = (W.HANDLE, C.c_void_p, W.LPWSTR, W.DWORD)
+        get_name.restype = W.DWORD
     while k32.VirtualQueryEx(h, C.c_void_p(addr), C.byref(mbi), C.sizeof(mbi)):
         base, size = mbi.BaseAddress or 0, mbi.RegionSize or 0
         if size == 0:
             break
         if (mbi.State == MEM_COMMIT and not (mbi.Protect & PAGE_NOACCESS)
                 and not (mbi.Protect & PAGE_GUARD)):
-            if not private_only or mbi.Type == MEM_PRIVATE:
+            if mapped_name:
+                if (mbi.Type == MEM_MAPPED and get_name(h, base, name_buffer, len(name_buffer))
+                        and name_buffer.value.rsplit("\\", 1)[-1].casefold() == mapped_name):
+                    out.append((base, size))
+            elif not private_only or mbi.Type == MEM_PRIVATE:
                 out.append((base, size))
         addr = base + size
         if addr > 0x7FFFFFFFFFFF:

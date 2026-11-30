@@ -49,7 +49,6 @@ LIST_SIZE_OFF = 0x18
 ARRAY_DATA_OFF = 0x20
 
 # 上次扫描到的地址（对局内有效，切局/地址失效时重扫）
-_CACHE = {"state": 0, "deck": 0, "deck_ids": [], "at": 0.0}
 _DECK_FILE_CACHE = {"key": None, "decks": [], "active": ""}
 _DECK_FILE_LOCK = threading.RLock()
 
@@ -93,19 +92,6 @@ def load_meta():
         return _META[0]
 
 
-def _deck_from_file():
-    """手动导入的卡组：gamedata/user_deck.json 的 cards 数组（40 张，可重复）。
-
-    截图/手填的兜底——内存扫描不到卡组时用它当基数。
-    """
-    try:
-        with open(USER_DECK_PATH, encoding="utf-8") as fh:
-            d = json.load(fh)
-        return [int(c) for c in (d.get("cards") or []) if c]
-    except Exception:
-        return []
-
-
 def _deck_file_key():
     paths = (os.path.join(HERE, "gamedata", "user_decks.json"), USER_DECK_PATH)
     out = []
@@ -124,23 +110,15 @@ def _refresh_deck_file_cache():
     with _DECK_FILE_LOCK:
         if key == _DECK_FILE_CACHE["key"]:
             return
-        decks, active = [], ""
-        p = os.path.join(HERE, "gamedata", "user_decks.json")
+        from constructed_decks import load
+        path = os.path.join(HERE, "gamedata", "user_decks.json")
         try:
-            with open(p, encoding="utf-8") as fh:
-                d = json.load(fh)
-            active = d.get("active") or ""
-            for item in d.get("decks") or []:
-                cards = [int(c) for c in (item.get("cards") or []) if c]
-                if cards:
-                    decks.append({"name": item.get("name") or "", "cards": cards})
-        except Exception:
-            pass
-        if not decks:
-            cards = _deck_from_file()
-            if cards:
-                decks = [{"name": "", "cards": cards}]
-        _DECK_FILE_CACHE.update(key=key, decks=decks, active=active)
+            data = load(path, legacy_path=USER_DECK_PATH)
+        except (OSError, ValueError):
+            return
+        _DECK_FILE_CACHE.update(key=key, decks=data['decks'], active=data.get('active') or '',
+                                active_id=data.get('active_id'), active_source=data.get('active_source'),
+                                fallback_id=data.get('fallback_id'))
 
 
 def _decks_from_file():
@@ -155,6 +133,20 @@ def _active_name():
     _refresh_deck_file_cache()
     with _DECK_FILE_LOCK:
         return _DECK_FILE_CACHE["active"]
+
+
+def _chosen_deck(decks, *, fallback=False):
+    from constructed_decks import key
+    _refresh_deck_file_cache()
+    with _DECK_FILE_LOCK:
+        if fallback and _DECK_FILE_CACHE.get("active_source") == "game":
+            fallback_id = _DECK_FILE_CACHE.get("fallback_id")
+            return next((deck for deck in decks if key(deck) == fallback_id), None)
+        active_id = _DECK_FILE_CACHE.get("active_id")
+        if active_id:
+            return next((deck for deck in decks if key(deck) == active_id), None)
+        active = _DECK_FILE_CACHE["active"]
+        return next((deck for deck in decks if deck["name"] == active), None)
 
 
 def _load_dsh_cards():
@@ -181,9 +173,10 @@ def _card_keys(cid):
     return list(dict.fromkeys(out))
 
 
-def card_meta(cid):
+def card_meta(cid, *, meta=None):
     """统一卡牌元数据查询，支持助手卡表和 dsh 解包卡表。"""
-    meta = load_meta()
+    if meta is None:
+        meta = load_meta()
     for key in _card_keys(cid):
         v = meta.get(key)
         if isinstance(v, dict) and v.get("name"):
@@ -488,6 +481,26 @@ def _find_deck(h, RW, state):
     return best[1]
 
 
+def _scan_current_deck(sample, hand, played, destroyed):
+    import shadow_warchess_reader as RW
+    pid, _ = RW.find_game_pid()
+    if not pid:
+        return []
+    try:
+        handle = RW.open_proc(pid)
+    except SystemExit:
+        # The client can exit between process discovery and OpenProcess.
+        return []
+    try:
+        state = {"addr": sample.get("addr"), "deckCount": sample.get("deck"),
+                 "life": sample.get("life"), "pp": sample.get("pp"), "maxpp": sample.get("maxpp"),
+                 "enemy": sample.get("enemy"), "mulliganDone": bool(sample.get("mulliganDone")),
+                 "retire": bool(sample.get("retire")), "hand": hand, "played": played, "destroyed": destroyed}
+        return _find_deck(handle, RW, state)
+    finally:
+        RW.k32.CloseHandle(handle)
+
+
 _LAST_SNAP = {"data": None, "at": 0.0}
 _LAST_SNAP_LOCK = threading.RLock()
 SNAPSHOT_STALE_SEC = 6.0  # Three missed two-second heartbeats.
@@ -499,12 +512,17 @@ def snapshot(min_refresh=3.0):
     读取竞态（frida 正在原子替换文件）或短暂无更新时沿用上一次快照，
     避免记牌器在「对局列表」和「当前卡组」之间来回闪。
     """
+    error = None
     try:
         snap = _snapshot_impl(min_refresh)
-    except Exception:
+    except Exception as exc:
         snap = None
+        error = repr(exc)
     now = time.monotonic()
     with _LAST_SNAP_LOCK:
+        if error and error != _LAST_SNAP.get("error"):
+            print("记牌器处理实时快照失败：%s" % error, flush=True)
+        _LAST_SNAP["error"] = error
         if snap is not None and snap.get("in_battle"):
             _LAST_SNAP["data"] = snap
             _LAST_SNAP["at"] = now - max(0.0, time.time() - snap["sample_at"] / 1000.0)
@@ -523,95 +541,87 @@ def snapshot(min_refresh=3.0):
         return snap
 
 
-def _snapshot_impl(min_refresh=3.0):
+def _full_deck_cards(deck):
+    cards = deck.get("cards") if isinstance(deck, dict) else None
+    if (isinstance(cards, list) and len(cards) == 40
+            and all(type(card) is int and 10_000_000 <= card < (1 << 30) for card in cards)):
+        return cards
+    return None
+
+
+def _snapshot_impl(min_refresh=3.0, *, live=None, allow_scan=True):
     """读常驻读取写出的 logs/deck_live.json，返回记牌器快照。"""
     import io
-    path = LIVE_PATH
-    try:
-        with io.open(path, encoding="utf-8") as fh:
-            raw = fh.read()
-        s = json.loads(raw)
-    except Exception:
-        # 读到半写 JSON、文件被替换或瞬时 IO 错误时由 snapshot() 返回缓存。
-        return None
-    if s.get("idle") or s.get("ended"):
-        return {"in_battle": False, "reason": "等待进入对局"}
+    s = live
+    if s is None:
+        try:
+            with io.open(LIVE_PATH, encoding="utf-8") as fh:
+                s = json.load(fh)
+        except Exception:
+            # 读到半写 JSON、文件被替换或瞬时 IO 错误时由 snapshot() 返回缓存。
+            return None
     age = time.time() - float(s.get("at") or 0) / 1000.0
     if age >= SNAPSHOT_STALE_SEC:
-        return {"in_battle": False, "reason": "对局已结束 / 实时读取未在跑"}
+        return {"in_battle": False, "reason": "等待实时读取重新连接"}
+    if s.get("ended") or (s.get("idle") and not s.get("opening")):
+        selected = s.get("gameSelection")
+        cards = _full_deck_cards(selected)
+        if cards and isinstance(selected.get("name"), str) and selected["name"].strip():
+            return {"in_battle": False, "reason": "游戏当前选中的卡组",
+                    "game_selection": {"name": selected["name"], "cards": cards}}
+        return {"in_battle": False, "reason": "等待进入对局"}
     ready = s.get("handReady", bool(s.get("mulliganDone") or (s.get("turn") or 0) > 0))
+    public = {
+        "opponentPublicHand": s.get("opponentPublicHand") or [],
+        "opponentPublicHandUncertain": s.get("opponentPublicHandUncertain") or [],
+        "opponentPublicHandUncertainLimit": s.get("opponentPublicHandUncertainLimit", 0),
+        "opponentPublicHandReady": bool(s.get("opponentPublicHandReady")),
+        "opponentPublicHandReason": s.get("opponentPublicHandReason"),
+        "boardAttack": s.get("boardAttack"),
+    }
     hand = [c for c in s.get("hand") or [] if c] if ready else []
     played = [c for c in s.get("played") or [] if c]
     destroyed = [c for c in s.get("destroyed") or [] if c]
-    deck_ids = _CACHE.get("deck_ids") or []
-    from_file = False
-    # 手动导入的卡组**优先**：内存扫描缓存可能是旧卡组/别的卡组，
-    # 会导致牌库数字不减、显示错误的卡组构成（用户 2026-10-29）
+    detected = s.get("constructedDeck")
+    deck_ids = _full_deck_cards(detected)
+    deck_source = "game"
+    if deck_ids is None and s.get("opening"):
+        detected = s.get("gameSelection")
+        deck_ids = _full_deck_cards(detected)
+        deck_source = "opening"
+    if deck_ids is None:
+        import constructed_decks
+        library = constructed_decks.load()
+        key = constructed_decks.current_key(library, fallback=True)
+        detected = next((item for item in library['decks'] if constructed_decks.key(item) == key), None)
+        deck_ids = _full_deck_cards(detected)
+        deck_source = "selected" if deck_ids is not None else "pending"
     names_by_id = {}
+    snapshot_meta = None
     def name_of(cid):
+        nonlocal snapshot_meta
         if cid not in names_by_id:
-            names_by_id[cid] = _name_of(cid)
+            if snapshot_meta is None:
+                snapshot_meta = load_meta()
+            names_by_id[cid] = str(card_meta(cid, meta=snapshot_meta).get("name") or "").strip()
         return names_by_id[cid]
 
-    decks_all = _decks_from_file()
-    if decks_all:
-        from_file = True
-        seen0 = [c for c in (hand + played + destroyed) if c]
-        active = _active_name()
-        ordered = [x for x in decks_all if x.get("name") == active]
-        ordered += [x for x in decks_all if x.get("name") != active]
-        if ordered[0].get("name") == active or not seen0:
-            deck_ids = ordered[0]["cards"]
-        else:
-            best = None
-            for item in ordered:
-                names = set(name_of(c) for c in item["cards"])
-                hit = sum(1 for c in seen0
-                          if name_of(c) and name_of(c) in names)
-                if best is None or hit > best[0]:
-                    best = (hit, item["cards"])
-            # 手牌少时（1~3 张）也要能匹配上：门槛 max(1, len//4)
-            need = max(1, len(seen0) // 4)
-            if best and best[0] >= need:
-                deck_ids = best[1]
-    # 有导入卡组时不再做内存扫描（本来就扫不到，白卡 6GB）
-    if not deck_ids and not from_file and not _CACHE.get("deck_scanning"):
-        _CACHE["deck_scanning"] = True
-        try:
-            import shadow_warchess_reader as RW
-            pid, _ = RW.find_game_pid()
-            h = RW.open_proc(pid)
-            state = {"addr": s.get("addr"), "deckCount": s.get("deck"),
-                     "life": s.get("life"), "pp": s.get("pp"), "maxpp": s.get("maxpp"), "enemy": s.get("enemy"), "mulliganDone": bool(s.get("mulliganDone")), "retire": bool(s.get("retire")), "hand": hand,
-                     "played": played, "destroyed": destroyed}
-
-            def _bg():
-                try:
-                    ids = _find_deck(h, RW, state)
-                    if ids:
-                        _CACHE["deck_ids"] = ids
-                finally:
-                    _CACHE["deck_scanning"] = False
-
-            threading.Thread(target=_bg, daemon=True).start()
-        except Exception:
-            _CACHE["deck_scanning"] = False
-        deck_ids = []
     if not deck_ids:
-        # 卡组没扫到：牌库列表留空，手牌由 deck_tracker 单独显示
-        return {"in_battle": True, "handReady": ready, "addr": s.get("addr"), "sample_at": s["at"], "deckCount": s.get("deck"),
+        # Live cards can still be shown while the complete game deck is unconfirmed.
+        return {"in_battle": True, "deck_source": deck_source, "handReady": ready, "addr": s.get("addr"), "sample_at": s["at"], "deckCount": s.get("deck"), "field": s.get("field"),
                 "life": s.get("life"), "pp": s.get("pp"), "maxpp": s.get("maxpp"), "enemy": s.get("enemy"), "mulliganDone": bool(s.get("mulliganDone")), "retire": bool(s.get("retire")), "hand": hand, "played": played,
                 "destroyed": destroyed, "total": 0,
                 "remaining": s.get("deck") or 0, "rows": [],
-                "overdraw": int(s.get("overdraw") or 0),
-                 "opponentPublicHand": s.get("opponentPublicHand") or [],
-                "opponentPublicHandReady": bool(s.get("opponentPublicHandReady")),
+                "overdraw": int(s.get("overdraw") or 0), "overdraw_cards": s.get("overdraw_cards") or [],
+                **public,
                 "playedFromHand": s.get("playedFromHand") or {}, "returnCounts": s.get("returnCounts", {}), "returned": bool(s.get("returned") or s.get("returnCounts"))}
     from collections import Counter
     total = Counter(deck_ids)
     returns = Counter({int(cid): n for cid, n in s.get("returnCounts", {}).items()})
+    additions = Counter({int(cid): n for cid, n in (s.get("deckAdditions") or {}).items()})
+    summons = Counter({int(cid): n for cid, n in (s.get("deckSummons") or {}).items()})
     available = total.copy()
-    for cid, count in returns.items():
+    for cid, count in (returns + additions).items():
         match = cid
         if cid not in total and name_of(cid):
             match = next((k for k in total if name_of(k) == name_of(cid)), cid)
@@ -645,7 +655,7 @@ def _snapshot_impl(min_refresh=3.0):
         cid = int(raw_id)
         if cid in total or (name_of(cid) and any(name_of(k) == name_of(cid) for k in total)):
             observed[cid] = max(observed[cid], int(qty))
-    evidence = mapped(observed) | in_hand
+    evidence = mapped(observed + summons) | in_hand
     if not s.get("returned") and not returns:
         evidence |= mapped(hand + played) | mapped(hand + destroyed)
     remaining = available - evidence
@@ -656,6 +666,8 @@ def _snapshot_impl(min_refresh=3.0):
         group = {cid: name_of(cid) or cid for cid in total}
         for cid, qty in total.items():
             capacity[group[cid]] += qty - in_hand[cid]
+        for cid, qty in additions.items():
+            capacity[name_of(cid) or cid] += qty
         for cid in sorted(total):
             key = group[cid]
             remaining[cid] = min(remaining[cid], max(0, capacity[key]))
@@ -663,45 +675,21 @@ def _snapshot_impl(min_refresh=3.0):
     if s.get("deck") == 0:
         remaining.clear()
     rows = [(cid, total[cid], remaining[cid], in_hand[cid]) for cid in sorted(set(total) | set(remaining))]
-    return {"in_battle": True, "handReady": ready, "addr": s.get("addr"), "sample_at": s["at"], "deckCount": s.get("deck"),
+    return {"in_battle": True, "deck_source": deck_source,
+            "deck_name": str(detected.get("name") or ""), "handReady": ready, "addr": s.get("addr"), "sample_at": s["at"], "deckCount": s.get("deck"), "field": s.get("field"),
             "life": s.get("life"), "pp": s.get("pp"), "maxpp": s.get("maxpp"), "enemy": s.get("enemy"), "mulliganDone": bool(s.get("mulliganDone")), "retire": bool(s.get("retire")), "hand": hand, "played": played,
             "destroyed": destroyed, "total": len(deck_ids),
-            "remaining": s.get("deck") or 0, "rows": rows,
-            "overdraw": int(s.get("overdraw") or 0),
-             "opponentPublicHand": s.get("opponentPublicHand") or [],
-                "opponentPublicHandReady": bool(s.get("opponentPublicHandReady")),
-                "playedFromHand": s.get("playedFromHand") or {}, "returnCounts": s.get("returnCounts", {}), "returned": bool(s.get("returned") or s.get("returnCounts"))}
+            "remaining": s.get("deck", len(deck_ids)), "rows": rows,
+            "overdraw": int(s.get("overdraw") or 0), "overdraw_cards": s.get("overdraw_cards") or [],
+            **public,
+            "playedFromHand": s.get("playedFromHand") or {}, "returnCounts": s.get("returnCounts", {}), "returned": bool(s.get("returned") or s.get("returnCounts"))}
 
 
 def warm_deck():
-    """同步扫描卡组并写入缓存（窗口启动前调用，不在 Tk 线程里扫）。"""
+    """Preload the card metadata and report the currently available deck size."""
+    load_meta()
+    current = snapshot()
+    if current.get("in_battle"):
+        return current.get("total") or 0
     decks = _decks_from_file()
-    if decks:
-        active = _active_name()
-        item = next((x for x in decks if x.get("name") == active), decks[0])
-        _CACHE["deck_ids"] = item["cards"]
-        return len(item["cards"])
-    import io
-    try:
-        with io.open(LIVE_PATH, encoding="utf-8") as fh:
-            raw = fh.read()
-        s = json.loads(raw)
-    except Exception:
-        return 0
-    ready = s.get("handReady", bool(s.get("mulliganDone") or (s.get("turn") or 0) > 0))
-    hand = [c for c in s.get("hand") or [] if c] if ready else []
-    played = [c for c in s.get("played") or [] if c]
-    destroyed = [c for c in s.get("destroyed") or [] if c]
-    try:
-        import shadow_warchess_reader as RW
-        pid, _ = RW.find_game_pid()
-        h = RW.open_proc(pid)
-        state = {"addr": s.get("addr"), "deckCount": s.get("deck"),
-                 "life": s.get("life"), "pp": s.get("pp"), "maxpp": s.get("maxpp"), "enemy": s.get("enemy"), "mulliganDone": bool(s.get("mulliganDone")), "retire": bool(s.get("retire")), "hand": hand,
-                 "played": played, "destroyed": destroyed}
-        ids = _find_deck(h, RW, state)
-        if ids:
-            _CACHE["deck_ids"] = ids
-        return len(ids)
-    except Exception:
-        return 0
+    return len((_chosen_deck(decks) or decks[0])["cards"]) if decks else 0

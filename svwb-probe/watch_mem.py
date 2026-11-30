@@ -1976,6 +1976,8 @@ def main():
                                                  args=(emit,), daemon=True).start()
                         except Exception:
                             pass
+                        _me = next((p for p in (_snap.get("players") or [])
+                                    if p.get("side") == "我方"), None)
                         # 对局内生的时候记下最近一次有效名次（出局时兜底用）
                         try:
                             if _me and int(_me.get("life") or 0) > 0:
@@ -2012,8 +2014,6 @@ def main():
                                         e.get("text", "") for e in _new[:3]))
                         except Exception:
                             pass
-                        _me = next((p for p in (_snap.get("players") or [])
-                                    if p.get("side") == "我方"), None)
                         if _me is not None:
                             # 先看是不是新一局（血量恢复 / 换主战者）→ 清空光环
                             _started = _maybe_new_game(_me.get("hero_id"),

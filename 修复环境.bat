@@ -20,7 +20,6 @@ echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0svwb-probe\setup_env.ps1" -Force
 set "RC=%errorlevel%"
-echo 配对结果和下载方法请看同目录的「Frida配对说明.txt」。
 
 echo.
 if "%RC%"=="0" (

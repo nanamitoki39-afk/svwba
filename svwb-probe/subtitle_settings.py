@@ -9,7 +9,9 @@
 import ctypes
 import json
 from pathlib import Path
+import ui_theme
 import tkinter as tk
+from tkinter import ttk
 import tkinter.font as tkfont
 from tkinter import colorchooser, filedialog, messagebox
 
@@ -78,7 +80,7 @@ DEFAULT_STYLE = {
     "ja_italic": False,
     "stroke_color": "#080a0d",
     "stroke_width": 1,
-    "locked": False,
+    "locked": True,
 }
 
 FR_PRIVATE = 0x10
@@ -169,6 +171,9 @@ class StyleDialog:
 
         self.w = tk.Toplevel(master)
         self.w.title("字幕样式")
+        self.w._style_dialog = self
+        from page_artwork import scroll_background, settings_page
+        settings_page(self.w)
         self.w.configure(bg=BG)
         try:
             self.w.attributes("-topmost", True)
@@ -192,14 +197,15 @@ class StyleDialog:
         area = tk.Frame(self.w, bg=BG)
         area.pack(fill="both", expand=True, padx=16, pady=4)
         self.scroll = tk.Canvas(area, bg=BG, highlightthickness=0)
-        scrollbar = tk.Scrollbar(area, orient="vertical", command=self.scroll.yview)
+        self.scroll._art_surface_canvas = True
+        scrollbar = ttk.Scrollbar(area, orient="vertical", command=self.scroll.yview)
         scrollbar.pack(side="right", fill="y")
         self.scroll.pack(side="left", fill="both", expand=True)
-        self.scroll.configure(yscrollcommand=scrollbar.set)
+        scroll_background(self.scroll, scrollbar)
         self.body = tk.Frame(self.scroll, bg=BG)
         item = self.scroll.create_window(0, 0, window=self.body, anchor="nw")
         self.body.bind("<Configure>", lambda e: self.scroll.configure(
-            scrollregion=self.scroll.bbox("all")))
+            scrollregion=self.scroll.bbox(item)))
         self.scroll.bind("<Configure>", lambda e: self.scroll.itemconfigure(item, width=e.width))
         self.w.bind("<MouseWheel>", lambda e: self.scroll.yview_scroll(
             -int(e.delta / 120), "units"))
@@ -248,7 +254,7 @@ class StyleDialog:
         self.import_label.pack(fill="x")
         self._refresh_import_label()
 
-        self.vars["locked"] = tk.BooleanVar(value=bool(self.style.get("locked", False)))
+        self.vars["locked"] = tk.BooleanVar(value=bool(self.style.get("locked", True)))
         tk.Checkbutton(self.body, text="锁定字幕位置（禁止拖动）",
                        variable=self.vars["locked"], bg=BG, fg=FG,
                        selectcolor=SELECT, activebackground=BG2,
@@ -323,7 +329,7 @@ class StyleDialog:
             val.config(text=str(int(float(v))))
             self._update_preview()
 
-        tk.Scale(row, from_=lo, to=hi, orient="horizontal", variable=var,
+        ui_theme.SettingsScale(row, from_=lo, to=hi, orient="horizontal", variable=var,
                  showvalue=False, bg=BG, fg=FG, troughcolor=TROUGH,
                  activebackground=GOLD_HI, highlightthickness=0, bd=0,
                  sliderrelief="flat", command=on_move,
@@ -338,6 +344,7 @@ class StyleDialog:
         self.vars[key] = var
         swatch = tk.Label(row, text="    ", bg=init, width=6, bd=0,
                           relief="flat")
+        swatch._theme_sample = True
         swatch.pack(side="left", padx=4)
         hexlab = tk.Label(row, text=init, bg=BG, fg=DIM, font=self.f_s,
                           width=10, anchor="w")
@@ -523,4 +530,8 @@ class StyleDialog:
 
 def open_settings(master, on_apply=None):
     """打开字幕样式设置窗。"""
-    return StyleDialog(master, on_apply)
+    from ui_theme import focus_dialog
+    existing = focus_dialog(master, "字幕样式")
+    if existing is None:
+        return StyleDialog(master, on_apply)
+    return existing._style_dialog

@@ -23,8 +23,17 @@ import tempfile
 import threading
 import time
 
+THINKING_TEXT = "AI 思考中…"
+ROLE_READY = "ROLE_READY"
+BATTLE_REPLY_SECONDS = 15
+CHAT_REPLY_SECONDS = 30
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+
+import companion_personas
+import companion_tactics
+from companion_personas import BUILTINS as PERSONALITIES
 
 
 def _user_dir():
@@ -57,22 +66,6 @@ DEFAULT_CONFIG = {
     "personality": "gentle",
 }
 
-# 四种性格：重点区分句式和情绪表达；建议内容仍必须服从当前局面。
-PERSONALITIES = {
-    "gentle": ("温柔体贴", "语气柔和耐心，先关心主人，再像并肩商量般给建议；失误时温和提醒一步，赢了具体夸操作，绝不挖苦。"),
-    "lively": ("元气活力", "热情明快、爱起哄，短句有节奏，适度感叹；关键抽牌或漂亮交换时带气氛，建议积极直接，避免每句都喊。"),
-    "tsundere": ("傲娇嘴硬", "先嘴硬后关心，偶尔说「才、才不是担心你」；提醒时装作嫌弃但讲清理由，赢了不情愿地承认打得不错，只傲娇不贬低主人。"),
-    "toxic": ("毒舌（慎用）", "吐槽尖锐简短，只针对本回合具体操作、费用或交换；吐槽后必须给可执行建议，不人身攻击、不骂脏话、不脱离场面泛泛辱骂。"),
-}
-
-# 每种性格的具体话术示例：让同样的建议用不同口吻说出来
-PERSONALITY_HINTS = {
-    "gentle": "说话示例：「别急着上，先把这个5费随从解掉，不然下回合要挨8点哦。」",
-    "lively": "说话示例：「冲！先解掉那个大怪，节奏就回来了！」",
-    "tsundere": "说话示例：「哼，才不是担心你被秒……那个5费随从先处理掉啦。」",
-    "toxic": "说话示例：「放着5攻不管，你是想下周再打？解了它。」",
-}
-
 _KNOW = {"data": None}
 
 
@@ -86,18 +79,6 @@ def _knowledge():
         except Exception:
             _KNOW["data"] = {}
     return _KNOW["data"]
-
-
-def _personality_id():
-    try:
-        p = (load_config().get("personality") or "gentle")
-    except Exception:
-        p = "gentle"
-    return p if p in PERSONALITIES else "gentle"
-
-
-def _personality_text():
-    return PERSONALITIES[_personality_id()][1]
 
 
 def remember_api(cfg):
@@ -314,9 +295,7 @@ def _guess_class():
     try:
         import deck_reader
         decks = deck_reader._decks_from_file()
-        active = deck_reader._active_name()
-        item = next((x for x in decks if x.get("name") == active),
-                    decks[0] if decks else None)
+        item = deck_reader._chosen_deck(decks) or next(iter(decks), None)
         if not item:
             return ""
         meta = deck_reader.load_meta()
@@ -465,11 +444,15 @@ def _new_http_session(requests):
 class Companion:
     """事件检测 + LLM 短评 + Edge TTS。"""
 
-    def __init__(self, on_text=None, on_state=None):
+    def __init__(self, on_text=None, on_state=None, on_thinking=None, on_emotion=None):
         self.cfg = load_config()
         self.last_error = ""
         self.on_text = on_text or (lambda s: None)
         self.on_state = on_state or (lambda s: None)
+        self.on_thinking = on_thinking or (lambda active: None)
+        self.on_emotion = on_emotion or (lambda mood: None)
+        self._confirmed_role = None
+        self._network_gate = threading.Lock()
         self._last = {}
         self._hand = []
         self._deck = None
@@ -532,9 +515,9 @@ class Companion:
         life = snap.get("life")
         if self._deck is not None and deck is not None:
             if deck < self._deck:
-                ev.append("抽了 %d 张牌" % (self._deck - deck))
+                ev.append("牌库减少 %d 张" % (self._deck - deck))
             elif deck > self._deck:
-                ev.append("有 %d 张牌回到了牌库" % (deck - self._deck))
+                ev.append("牌库增加 %d 张" % (deck - self._deck))
         if self._life is not None and life is not None and life < self._life:
             ev.append("生命值掉了 %d 点（现在 %d）" % (self._life - life, life))
         old = list(self._hand)
@@ -542,7 +525,7 @@ class Companion:
             if name in old:
                 old.remove(name)
             else:
-                ev.append("抽到「%s」" % name)
+                ev.append("「%s」加入手牌" % name)
         for name in old:
             ev.append("「%s」离开了手牌" % name)
         if commit:
@@ -569,9 +552,7 @@ class Companion:
             if key == self._deck_context_key:
                 return self._deck_context
             decks = deck_reader._decks_from_file()
-            active = deck_reader._active_name()
-            item = next((x for x in decks if x.get("name") == active),
-                        decks[0] if decks else None)
+            item = deck_reader._chosen_deck(decks) or next(iter(decks), None)
             meta = deck_reader.load_meta()
             from collections import Counter
             classes = Counter()
@@ -593,223 +574,227 @@ class Companion:
             pass
         return self._deck_context
 
-    def _prompt(self, snap, events, hand_names):
-        """只用本回合相关数据组短 prompt；卡牌元数据由 deck_reader 缓存。"""
+    def _use_battle_model(self):
+        # The existing control is “启用陪玩”. Older configurations lack use_llm.
+        return bool((self.cfg.get("api_key") or "").strip() and self.cfg.get("use_llm", True))
+
+    def _battle_context(self, snap, events, include_roster=False):
         import deck_reader
-        deck_context = self._deck_context_cached()
-        meta = deck_reader.load_meta()
+        meta = deck_reader.load_meta() or {}
+        own_cards = []
+        effects = []
 
-        def card(cid):
-            return meta.get(str(cid)) or {}
+        def effect(card):
+            text = re.sub(r"<br\s*/?>|<hr\s*/?>", "；", card.get("skill") or "", flags=re.I)
+            return " ".join(re.sub(r"<[^>]+>", "", text).split())[:450]
 
-        def describe(unit):
-            cid = unit.get("cardId")
-            m = card(cid)
-            name = m.get("name") or _card_name(cid)
-            # 护符（type 2/3）没有面板数据，不能显示 0/0
-            if int(m.get("type") or 0) in (2, 3):
-                return "%s（护符）" % name
-            atk, life = int(unit.get("atk") or 0), int(unit.get("life") or 0)
-            return "%s %d/%d" % (name, atk, life)
+        def name(cid, card):
+            return card.get("name") or _card_name(cid)
 
-        my_field = list(snap.get("field") or [])[:5]
+        def board(data, own=False):
+            units = data.get("field")
+            if not isinstance(units, list):
+                return "未知"
+            result = []
+            for unit in units:
+                if not isinstance(unit, dict):
+                    continue
+                cid = unit.get("cardId")
+                card = meta.get(str(cid), {})
+                if own:
+                    own_cards.append(card)
+                label = name(cid, card)
+                if card.get("type") in (2, 3):
+                    label += "（护符）"
+                elif unit.get("atk") is not None and unit.get("life") is not None:
+                    label += " %s/%s" % (unit["atk"], unit["life"])
+                    attack = unit.get("canAttack")
+                    if type(attack) is bool:
+                        label += "（可攻击）" if attack else "（本回合不能攻击）"
+                if card.get("type") in (2, 3):
+                    stacks = unit.get("stacks")
+                    if type(stacks) is int and stacks >= 0:
+                        label += f"（积蓄{stacks}）"
+                    if type(unit.get("canActivate")) is bool:
+                        label += "（可启动）" if unit["canActivate"] else "（当前不可启动）"
+                active_tags = [word for key, word in (("ward", "守护"), ("barrier", "屏障"),
+                               ("ambush", "潜行"), ("destructionImmune", "免于能力破坏"))
+                               if unit.get(key) is True]
+                if active_tags:
+                    label += "（当前" + "、".join(active_tags) + "）"
+                rules = effect(card)
+                effects.append(rules)
+                result.append(label + ("，卡面：" + rules if rules else ""))
+            return " | ".join(result) or "空"
+
+        facts = companion_tactics.resources(snap)
         enemy = snap.get("enemy") or {}
-        enemy_field = list(enemy.get("field") or [])[:5]
-        my_txt = "、".join(describe(x) for x in my_field) or "空"
-        enemy_txt = "、".join(describe(x) for x in enemy_field) or "空"
-        turn = snap.get("turn")
-        # 当前读取器的费用字段尚未对照游戏验证。
-        pp = snap.get("pp") if snap.get("pp_verified") else None
-        maxpp = snap.get("maxpp") if snap.get("pp_verified") else None
-
-        # 检查完整手牌，避免漏掉靠后的解场牌。
-        hand_ids = [c for c in (snap.get("hand") or []) if c]
-        threats = [u for u in enemy_field
-                   if int(u.get("atk") or 0) >= 3 or int(u.get("life") or 0) >= 4]
-        # 解场牌判定：必须明确指向**敌方**随从，且不是「破坏自己」那种
-        ENEMY_REMOVE = ("敌方随从", "对手的随从", "对手场上", "对对手的战场",
-                        "破坏对手", "消灭对手", "对方随从", "对手方随从",
-                        "使敌方", "给予敌方随从")
-        SELF_REMOVE = ("自己的战场", "自己的随从", "该随从", "我方随从",
-                       "自己的卡牌", "返回手牌")
-        playable_removal = []
-        key_cards = []
-        for cid in hand_ids:
-            m = card(cid)
-            cost = int(m.get("cost") or 0)
-            skill = " ".join((m.get("skill") or "").split())
-            name = m.get("name") or _card_name(cid)
-            if skill and pp is not None and cost <= pp:
-                key_cards.append("%s(%s费)%s" % (name, cost, skill[:18]))
-            if pp is not None and cost <= pp:
-                is_removal = any(w in skill for w in ENEMY_REMOVE) and \
-                    not any(w in skill for w in SELF_REMOVE)
-                if is_removal:
-                    playable_removal.append(name)
-
-        # ---- 斩杀判断：场攻 + 手牌直伤 >= 对手生命 ----
-        my_attack = sum(int(u.get("atk") or 0) for u in my_field)
-        try:
-            enemy_life = int(enemy.get("life") or 0)
-        except (TypeError, ValueError):
-            enemy_life = 0
-        hand_damage = 0
-        burst_cards = []
-        dmg_re = re.compile(r"(?:造成|给予)(\d+)点伤害")
-        # 伤害目标判定：只认打主战者的，打随从的不算斩杀
-        FACE_WORDS = ("主战者", "对手生命", "敌方英雄", "对方生命",
-                      "对对手造成", "对敌方造成")
-        MINION_WORDS = ("随从", "战场上的", "1个", "一个", "随机")
-        for cid in hand_ids:
-            m2 = card(cid)
-            skill2 = " ".join((m2.get("skill") or "").split())
-            cost2 = int(m2.get("cost") or 0)
-            if pp is not None and cost2 > pp:
-                continue
-            mm = dmg_re.search(skill2)
-            if mm:
-                # 看伤害出现位置前后 40 字符，判断打的是谁
-                around = skill2[max(0, mm.start() - 40): mm.end() + 40]
-                if any(w in around for w in MINION_WORDS):
-                    continue       # 打随从，不算脸伤
-                if not any(w in around for w in FACE_WORDS):
-                    continue       # 没明确说打脸，保守不算
-                n = int(mm.group(1))
-                hand_damage += n
-                burst_cards.append("%s(%d伤)" % (
-                    m2.get("name") or _card_name(cid), n))
-        lethal = enemy_life > 0 and hand_damage > 0 and \
-            (my_attack + hand_damage) >= enemy_life
-
-        # ---- 我方承伤风险 ----
-        enemy_attack = sum(int(u.get("atk") or 0) for u in enemy_field)
-        my_life = int(snap.get("life") or 20)
-
-        advice = []
-        if lethal:
-            advice.append("能斩杀了：场攻%d + 手牌伤害%d（%s）≥ 对手生命%d" % (
-                my_attack, hand_damage, "、".join(burst_cards[:2]), enemy_life))
-        if enemy_attack >= my_life and my_life > 0:
-            advice.insert(0, "这回合不解场会死：对手场攻%d ≥ 我方生命%d" % (
-                enemy_attack, my_life))
-        elif enemy_attack >= 6 and my_life <= 10:
-            advice.insert(0, "血量危险（%d血/对手场攻%d），优先解场或架墙" % (
-                my_life, enemy_attack))
-        if threats and playable_removal:
-            target = max(threats, key=lambda u: int(u.get("atk") or 0))
-            t_name = _card_name(target.get("cardId"))
-            t_atk = int(target.get("atk") or 0)
-            t_life = int(target.get("life") or 0)
-            advice.append("用【%s】处理【%s】（%d/%d），不然下回合要挨%d点" % (
-                playable_removal[0], t_name, t_atk, t_life, t_atk))
-        elif threats and my_field:
-            advice.append("对手有%d攻高威胁随从，考虑交换，别让血线崩" % max(
-                int(u.get("atk") or 0) for u in threats))
-        elif threats:
-            advice.append("对手有威胁随从，本回合优先守脸或找解场")
-        # ---- 参考欧丝 AI 建议的 7 类：Act / Attack / Evolve / Fusion /
-        #      ExtraPP / TurnEnd / Mulligan ----
-        focus = []   # [(优先级, 类型, 内容)]
-
-        # 1) Attack：斩杀
-        if lethal:
-            focus.append((100, "斩杀", "能斩杀了：场攻%d + 手牌伤害%d（%s）≥ 对手生命%d" % (
-                my_attack, hand_damage, "、".join(burst_cards[:2]), enemy_life)))
-        # 2) Attack：会被打死
-        if enemy_attack >= my_life and my_life > 0:
-            focus.append((98, "守脸", "这回合不解场会死：对手场攻%d ≥ 我方生命%d" % (
-                enemy_attack, my_life)))
-        # 3) Mulligan：换牌阶段
-        if turn is not None and int(turn) == 0 and not snap.get("mulliganDone"):
-            focus.append((95, "换牌", "换牌阶段：优先换掉高费卡，留低费起手"))
-        # 4) Attack：血线危险
-        elif enemy_attack >= 6 and my_life <= 10:
-            focus.append((90, "守脸", "血量危险（%d血/对手场攻%d），优先解场或架墙" % (
-                my_life, enemy_attack)))
-        # 5) Act：解场
-        if threats and playable_removal:
-            target2 = max(threats, key=lambda u: int(u.get("atk") or 0))
-            focus.append((85, "解场", "用【%s】处理【%s】（%d/%d），不然要挨%d点" % (
-                playable_removal[0], _card_name(target2.get("cardId")),
-                int(target2.get("atk") or 0), int(target2.get("life") or 0),
-                int(target2.get("atk") or 0))))
-
-        # 6) Evolve：手牌里有「进化时」收益的牌，且够费
-        evolve_cards = []
-        # 7) Fusion：手牌里有融合牌
-        fusion_cards = []
-        for cid in hand_ids:
-            m3 = card(cid)
-            sk = " ".join((m3.get("skill") or "").split())
-            nm = m3.get("name") or _card_name(cid)
-            cost3 = int(m3.get("cost") or 0)
-            if pp is not None and cost3 > pp:
-                continue
-            if "进化" in sk and ("进化时" in sk or "进化后" in sk):
-                evolve_cards.append(nm)
-            if "融合" in sk:
-                fusion_cards.append(nm)
-        if evolve_cards:
-            focus.append((55, "进化", "【%s】进化有额外效果，可以考虑进化" % evolve_cards[0]))
-        if fusion_cards:
-            focus.append((50, "融合", "【%s】可以融合，先融合再出更划算" % fusion_cards[0]))
-
-        # 8) TurnEnd：费用没用完但没牌可出 / 已经没有可行动作
-        if pp is not None and hand_ids:
-            playable_any = False
-            for cid in hand_ids:
-                m4 = card(cid)
-                if int(m4.get("cost") or 0) <= pp:
-                    playable_any = True
-                    break
-            if not playable_any and not my_field:
-                focus.append((40, "结束回合", "手上没够费的牌了，可以结束回合"))
-
-        # ExtraPP：pp 字段尚未验证，暂不生成建议（等 pp_verified 之后再开）
-
-        focus.sort(key=lambda x: -x[0])
-        if focus:
-            advice = ["[%s] %s" % (t, c) for _, t, c in focus[:2]]
+        hand = []
+        from collections import Counter
+        cards = snap.get("hand") or []
+        costs = snap.get("hand_costs")
+        if snap.get("hand_costs_verified") is not True or not isinstance(costs, list) or len(costs) != len(cards):
+            costs = [None] * len(cards)
         else:
-            advice = []
-
-        _pkey = self.cfg.get("personality") or "gentle"
-        if _pkey not in PERSONALITIES:
-            _pkey = "gentle"
-        personality = PERSONALITIES[_pkey][1]
-        hint = PERSONALITY_HINTS.get(_pkey, "")
+            costs = [cost if type(cost) is int and 0 <= cost <= 99 else None for cost in costs]
+        for (cid, current), count in Counter(zip(cards, costs)).items():
+            card = meta.get(str(cid), {})
+            cost = card.get("cost")
+            rules = effect(card)
+            own_cards.append(card)
+            effects.append(rules)
+            actual = "；当前费用%d" % current if type(current) is int and 0 <= current <= 99 else ""
+            kind = {1: "随从", 2: "护符", 3: "护符", 4: "法术"}.get(card.get("type"))
+            if kind == "随从" and type(card.get("atk")) is int and type(card.get("life")) is int:
+                kind += " %d/%d" % (card["atk"], card["life"])
+            if kind:
+                actual += "；" + kind
+            hand.append("%s ×%d | 基础费用%s%s | %s" % (
+                name(cid, card), count, cost if type(cost) is int else "未知",
+                actual, rules or "卡面效果未知"))
         lines = [
-            "鲸鲸口吻：" + personality,
-            hint,
-            "只依据场面和手牌说一句（40 字以内）；优先给可执行的操作建议"
-            "（出哪张牌、打哪个目标、为什么），没有具体建议时才评论刚发生的事。",
-            "我方%s 费用%s/%s 生命%s；场上：%s。" % (
-                deck_context.get("class") or "", pp if pp is not None else "未知", maxpp if maxpp is not None else "未知", snap.get("life"), my_txt),
-            "对手场上：%s；对手生命%s。" % (enemy_txt, enemy.get("life", "?")),
-            "手牌：%s；牌库%s；回合%s。" % (
-                "、".join(hand_names) if hand_names else "空",
-                snap.get("deck"), turn),
+            "快照回合%s；我方生命%s；对手生命%s。" % (
+                snap.get("turn", "未知"), snap.get("life", "未知"), enemy.get("life", "未知")),
+            companion_tactics.describe(facts),
+            "我方场上：" + board(snap, own=True),
+            "对手场上：" + board(enemy),
+            "我方手牌（只标注已确认的当前费用）：",
+            *(hand or (["空"] if isinstance(snap.get("hand"), list) and snap.get("handReady") is not False else ["未知"])),
         ]
-        if advice:
-            lines.append("场面判断：" + "；".join(advice[:1]))
-        elif key_cards:
-            lines.append("可用手牌：" + key_cards[0])
+        for side, player in (("我方", snap), ("对手", enemy)):
+            cap = player.get("maxLife", player.get("max_life"))
+            life = player.get("life")
+            if type(cap) is int and type(life) is int and 0 <= life <= cap:
+                lines.append(f"{side}当前生命{life}/{cap}，最多可回复{cap-life}点。")
+        if facts["pp"] is not None and facts["own"] is True:
+            available, _ = facts["pp"]
+            lines.append("已确认普通预算%d；额外能量可用并选择消耗时的预算%d。"
+                         % (available, available + 1)
+                         if facts["extra"] is True else "已确认普通预算%d。" % available)
         if events:
-            lines.append("刚发生：" + "；".join(events[:1]))
-        lines.append("卡牌效果只按括号里的描述说，别自己发明用途"
-                     "（描述写回血就是回血，不能说过牌/斩杀）；护符没有攻击/生命面板，"
-                     "别给它编攻血；限 40 字，不编造事实；牌库数字是剩余张数，**不是洗回张数**；不给与当前局面无关的泛化建议。")
+            lines.append("刚发生：" + "；".join(events[:2]))
+        lines.extend(companion_tactics.burn_route(snap, meta, costs, facts, effect))
+        lines.extend(companion_tactics.area_damage_notes(snap, meta, costs, facts, effect))
+        lines.extend(companion_tactics.artifact_clear_notes(snap, meta, costs, facts, effect))
+        lines.extend(companion_tactics.battle_notes(snap, own_cards, effects, facts))
+        if include_roster or (type(snap.get("deck")) is int and snap["deck"] > 0):
+            try:
+                ledger = deck_reader._snapshot_impl(live=snap, allow_scan=False) or {}
+                rows = ledger.get("rows") or []
+                if include_roster:
+                    roster = Counter()
+                    for cid, original, _, _ in rows:
+                        if original > 0:
+                            roster[name(cid, meta.get(str(cid), {}))] += original
+                    lines.append("记牌器当前卡组（起始构成）：" + ("、".join(
+                        f"{card}×{n}" for card, n in roster.items()) or "未知"))
+                lines.extend(companion_tactics.draw_combo_notes(snap, rows, meta, costs, facts, effect))
+                lines.extend(companion_tactics.draw_lines(snap, rows, meta, costs, facts, effect))
+            except (OSError, ValueError, TypeError, KeyError):
+                lines.append("牌库构成暂不可用，抽到斩杀或解场组件的概率未知。")
         return "\n".join(lines)
 
-    def _call_llm(self, prompt, timeout=(6, 20), max_tokens=48,
-                  on_chunk=None, stream=True):
+    def _prompt(self, snap, events, hand_names):
+        return "\n".join((
+            companion_tactics.RULES,
+            "先给推荐路线，列出卡名、顺序、目标和费用，再说明赌抽或备选。若正在对手回合，只分析威胁和下回合计划。",
+            self._battle_context(snap, events),
+        ))
+
+    def _persona_message(self):
+        return {"role": "system", "content":
+                "按以下设定扮演陪玩角色。角色设定决定口吻，卡牌规则与实际数据决定操作建议。\n"
+                + companion_personas.instruction(self.cfg.get("personality"))}
+
+    def _confirm_role(self, is_current=None, deadline=None):
+        persona = self._persona_message()
+        cfg = self.cfg
+        key = (persona["content"], *(cfg.get(field) for field in
+               ("provider", "base_url", "model", "api_key")))
+        request = {"role": "user", "content":
+                   "先接收上述角色设定。确认可以按它扮演后，只回复 ROLE_READY。"}
+        if self._closed or (is_current is not None and not is_current()):
+            return None
+        if key != self._confirmed_role:
+            response = self._call_llm("", timeout=(4, 10), max_tokens=32, stream=False,
+                                      messages=[persona, request], is_current=is_current, deadline=deadline)
+            if response != ROLE_READY:
+                if response:
+                    self.last_error = "模型未确认角色设定，请重试或更换模型。"
+                return None
+            self._confirmed_role = key
+        if self._closed or cfg is not self.cfg or (is_current is not None and not is_current()):
+            return None
+        return [dict(persona), request, {"role": "assistant", "content": ROLE_READY}]
+
+    def _reply_in_role(self, prompt, is_current=None, deadline=None, **kwargs):
+        messages = self._confirm_role(is_current, deadline)
+        if messages is None:
+            return None
+        messages.append({"role": "user", "content": prompt})
+        return self._call_llm(prompt, messages=messages, is_current=is_current, deadline=deadline, **kwargs)
+
+    def _call_llm(self, prompt, timeout=(6, 20), max_tokens=None,
+                  on_chunk=None, stream=True, messages=None, is_current=None, deadline=None):
+        if deadline is None:
+            return self._request_llm(prompt, timeout, max_tokens, on_chunk, stream, messages, is_current)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            self.last_error = "AI 思考超时"
+            return None
+        if not self._network_gate.acquire(False):
+            self.last_error = "上一次 AI 请求正在收尾，请稍后再试。"
+            return None
+        finished = threading.Event()
+        stopped = threading.Event()
+        result, partial = [], []
+        latest_emit = 0.0
+
+        def current():
+            return (not self._closed and not stopped.is_set() and time.monotonic() < deadline
+                    and (is_current is None or is_current()))
+
+        def receive(text):
+            nonlocal latest_emit
+            if current():
+                partial[:] = [text]
+                now = time.monotonic()
+                if on_chunk and now - latest_emit >= .08:
+                    latest_emit = now
+                    on_chunk(text)
+
+        def work():
+            try:
+                result.append(self._request_llm(prompt, tuple(min(t, left) for t in timeout),
+                                                max_tokens, receive, stream, messages, current))
+            finally:
+                self._network_gate.release()
+                finished.set()
+
+        try:
+            threading.Thread(target=work, name="companion-api", daemon=True).start()
+        except (RuntimeError, OSError):
+            self._network_gate.release()
+            self.last_error = "无法启动 AI 请求"
+            return None
+        while current() and not finished.wait(min(.10, max(0, deadline - time.monotonic()))):
+            pass
+        if finished.is_set() and current():
+            return (result[0] if result else None) or (partial[0] if stream and partial else None)
+        stopped.set()
+        if not self._closed and (is_current is None or is_current()):
+            self.last_error = "AI 思考超时"
+            return partial[0] if stream and partial else None
+        return None
+
+    def _request_llm(self, prompt, timeout, max_tokens, on_chunk, stream, messages, is_current):
         """调用 OpenAI 兼容接口。
 
         · 连接失败（DNS / IPv6 / 代理）时强制 IPv4 重试一次；
         · 陪玩用流式，测试 AI 用非流式，避免等完整 SSE；
         · 所有异常都写入 last_error，不再让后台线程静默死掉。
         """
-        if getattr(self, "_closed", False):
+        if getattr(self, "_closed", False) or (is_current is not None and not is_current()):
             return None
         try:
             import requests
@@ -849,9 +834,12 @@ class Companion:
             model = ((PROVIDERS.get(cfg.get("provider")) or {}).get("model")
                      or "deepseek-chat")
         payload = {"model": model,
-                   "messages": [{"role": "user", "content": prompt}],
-                   "max_tokens": max_tokens, "temperature": 0.7,
+                   "messages": messages if messages is not None else
+                   [self._persona_message(), {"role": "user", "content": prompt}],
+                   "temperature": 0.7,
                    "stream": bool(stream)}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         started = time.monotonic()
         connected = None
         first = None
@@ -866,7 +854,7 @@ class Companion:
             return None
 
         def _post(timeout_value, stream_value=None):
-            if getattr(self, "_closed", False):
+            if getattr(self, "_closed", False) or (is_current is not None and not is_current()):
                 raise RuntimeError("AI 陪玩已关闭")
             if stream_value is None:
                 stream_value = bool(stream)
@@ -879,7 +867,8 @@ class Companion:
                 r = _post(timeout)
             except Exception as e:
                 # 只有连接类错误才换 IPv4 重试；读超时重试只会越等越久。
-                retry = (not getattr(self, "_closed", False) and exc is not None and isinstance(
+                retry = (not getattr(self, "_closed", False) and exc is not None
+                         and not isinstance(e, exc.SSLError) and isinstance(
                     e, (exc.ConnectTimeout, exc.ConnectionError)))
                 if not retry:
                     raise
@@ -901,7 +890,8 @@ class Companion:
                 self.last_error = explain_http_error(r.status_code, r.text)
                 return None
 
-            if not stream:
+            content_type = str(getattr(r, "headers", {}).get("Content-Type", "")).lower()
+            if not stream or "application/json" in content_type:
                 data = {}
                 try:
                     data = r.json() or {}
@@ -917,7 +907,7 @@ class Companion:
                     on_chunk(_named_reply(result))
             else:
                 for raw in r.iter_lines(chunk_size=1, decode_unicode=True):
-                    if getattr(self, "_closed", False):
+                    if self._closed or (is_current is not None and not is_current()):
                         return None
                     if not raw:
                         continue
@@ -945,6 +935,8 @@ class Companion:
                         on_chunk(_named_reply("".join(pieces), partial=True))
                 result = "".join(pieces).strip()
                 if not result:
+                    if is_current is not None and not is_current():
+                        return None
                     # 兼容不返回 SSE 内容的 OpenAI 代理；用较短超时只补一次。
                     try:
                         r.close()
@@ -989,11 +981,11 @@ class Companion:
                     elif isinstance(e, exc.ReadTimeout):
                         msg = ("模型响应超时：API 已连接，但模型未及时返回。"
                                "可换 deepseek-chat 等更快的模型，或检查接入点状态。")
+                    elif isinstance(e, exc.SSLError):
+                        msg = "TLS 安全连接失败：检查系统时间、代理证书或网络拦截。"
                     elif isinstance(e, exc.ConnectionError):
                         msg = ("网络连接失败：请检查网络、代理和 API 地址；"
                                "若使用 Clash/加速器，请开启系统代理或设置 HTTPS_PROXY。")
-                    elif isinstance(e, exc.SSLError):
-                        msg = "TLS 安全连接失败：检查系统时间、代理证书或网络拦截。"
                 if not msg:
                     msg = "请求失败（%s）：%s" % (type(e).__name__, str(e)[:180])
             except Exception:
@@ -1012,48 +1004,25 @@ class Companion:
 
     # ---------------- Edge TTS ----------------
     def _template_reply(self, events, hand_names, snap):
-        """本地模板回复：即时、不花 API（LLM 太慢时用）。"""
-        import random
-        pers = self.cfg.get("personality") or "gentle"
-        ev = (events or [])[:2]
-        low_life = (snap.get("life") or 99) <= 6
+        """Use observed risks for a short fallback when the model is unavailable."""
         enemy = snap.get("enemy") or {}
-        enemy_field = len(enemy.get("field") or [])
-        my_field = len(snap.get("field") or [])
-        pool = []
-        if any("抽到" in e for e in ev):
-            pool += ["抽到新牌啦～", "这张摸得不错嘛", "手牌又厚了一点"]
-        if any("掉了" in e or "受伤" in e for e in ev) or low_life:
-            pool += ["小心点，血不多了", "稳住，别硬拼", "先保命要紧"]
-        if enemy_field >= 3:
-            pool += ["对面铺起来了，注意解场", "对面场面有点大"]
-        if my_field >= 3:
-            pool += ["我们场面不错嘛", "压着打，别松"]
-        if hand_names:
-            pool += ["手牌还行，找机会打", "别急着出，留着换"]
-        if pers == "toxic":
-            pool += ["就这？继续表演", "三流的决斗者用着四流的牌组"]
-        elif pers == "tsundere":
-            pool += ["哼，才没有在担心你", "别、别误会，我只是顺便看看"]
-        else:
-            pool += ["加油呀～", "打得不错嘛", "我在这看着呢"]
-        if not pool:
-            pool = ["嗯……", "继续打吧"]
-        return random.choice(pool)
+        attackers = [unit for unit in (enemy.get("field") or [])
+                     if type(unit.get("atk")) is int and unit["atk"] > 0]
+        life = snap.get("life")
+        if attackers and type(life) is int and sum(unit["atk"] for unit in attackers) >= life:
+            threat = max(attackers, key=lambda unit: unit["atk"])
+            card = _card_name(threat.get("cardId"))
+            return f"对面场攻可能威胁到{life}血，优先检查能否解掉{card}。"
+        if len(snap.get("field") or []) >= 5:
+            return "我方场地满了，考虑先交换腾一格，再下随从或护符。"
+        if len(hand_names) >= 9:
+            return "手牌已经满了，抽牌前可以先腾一个手牌位。"
+        return "先确认当前费用和进化资格，再决定是解场还是保留资源。"
 
-    def _pet_action(self, action):
-        """让宠物播放一个动作（跨进程：写 logs/_pet_cmd.json，宠物轮询读取）。"""
-        try:
-            import json as _json
-            p = os.path.join(HERE, "logs", "_pet_cmd.json")
-            tmp = p + ".tmp"
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as fh:
-                _json.dump({"action": action, "at": time.time()}, fh,
-                           ensure_ascii=False)
-            os.replace(tmp, p)
-        except Exception:
-            pass
+    def _show_reply(self, text):
+        from pet_models import reply_emotion
+        self.on_emotion(reply_emotion(text))
+        self.on_text(text)
 
     def _speak(self, text):
         if not self.cfg.get("tts_enabled"):
@@ -1101,8 +1070,15 @@ class Companion:
         if enabled and not snap and now < self._valid_until:
             return
         active = bool(enabled and snap and not snap.get("idle")
-                      and now < (snap.get("at") or 0) / 1000.0 + 30)
-        context = (snap.get("addr"), snap.get("turn")) if active else None
+                      and now < (snap.get("at") or 0) / 1000.0 + 6)
+        context = None
+        if active:
+            enemy = snap.get("enemy") or {}
+            context = (snap.get("addr"), snap.get("turn"), snap.get("handReady"),
+                       snap.get("hand"), snap.get("field"), snap.get("life"),
+                       enemy.get("field"), enemy.get("life"), snap.get("deck"),
+                       companion_tactics.resources(snap),
+                       snap.get("hand_costs") if snap.get("hand_costs_verified") is True else None)
         if context is None and self._context is not None:
             self._last_turn = None
             if hasattr(self, "_last_addr"):
@@ -1111,12 +1087,12 @@ class Companion:
             self._generation += 1
             self._context = context
         if active:
-            self._valid_until = (snap["at"] / 1000.0) + 30
+            self._valid_until = (snap["at"] / 1000.0) + 6
         if not active:
             if enabled and not self._busy:
                 self._maybe_end_battle()
             return
-        if self._busy:
+        if self._busy or self._network_gate.locked():
             return
         # 换牌阶段不开口，等他确定手牌再说
         if not snap.get("handReady", bool(snap.get("mulliganDone") or (snap.get("turn") or 0) > 0)):
@@ -1133,52 +1109,49 @@ class Companion:
         with self._lock:
             events = self._diff(snap, commit=False)
         hand_names = _norm(snap.get("hand"))
-        if not events and not hand_names:
-            return
+        if not events and not hand_names and not snap.get("field"):
+            if not (snap.get("enemy") or {}).get("field"):
+                return
         now = time.time()
-        # 播报降频：平时 6 秒内最多一次；普通出牌 18 秒内最多一次（用户 2026-10-29 要求多说）
-        if now - self._last_call < 6.0:
-            return
-        important = any(("抽到" in e) or ("掉了" in e) or ("回到了牌库" in e)
-                        for e in events)
-        if not important and now - self._last_call < 18.0:
+        # Respond to a new turn promptly while spacing retries of changed snapshots.
+        if now - self._last_call < 3.0:
             return
         with self._lock:
             self._diff(snap)
-        self._last_turn = turn
         self._last_call = now
-        if not self.cfg.get("use_llm"):
+        if not self._use_battle_model():
+            self._last_turn = turn
             # 默认模板：即时开口（LLM 动辄 30~60 秒，对局结束才回来）
             try:
                 line = self._template_reply(events, hand_names, snap)
-                self.on_text(line)
+                self._show_reply(line)
                 threading.Thread(target=self._speak, args=(line,), daemon=True).start()
             except Exception:
                 pass
             return
-        prompt = self._prompt(snap, events, hand_names)
         self._busy = True
         generation = self._generation
 
+        def is_current():
+            return not self._closed and generation == self._generation
+
         def publish(text):
-            if generation == self._generation:
+            if is_current():
                 self.on_text(text)
 
         def _work():
             try:
-                line = self._call_llm(
-                    prompt, on_chunk=publish)
-                if generation != self._generation:
+                prompt = self._prompt(snap, events, hand_names)
+                if not is_current():
                     return
+                line = self._reply_in_role(prompt, timeout=(4, BATTLE_REPLY_SECONDS),
+                                      deadline=time.monotonic() + BATTLE_REPLY_SECONDS,
+                                      on_chunk=publish, is_current=is_current)
+                if not is_current():
+                    return
+                self._last_turn = turn
                 if line:
                     print("AI 说：%s" % line, flush=True)
-                    try:
-                        import random as _rnd
-                        if _rnd.random() < 0.5:
-                            self._pet_action(_rnd.choice(
-                                ["喷水", "开盖", "自拍", "番茄酱"]))
-                    except Exception:
-                        pass
                     try:
                         with open(os.path.join(HERE, "logs",
                                                "companion.log"), "a",
@@ -1187,13 +1160,15 @@ class Companion:
                                      % (time.strftime("%H:%M:%S"), line))
                     except Exception:
                         pass
-                    self.on_text(line)
+                    self._show_reply(line)
                     threading.Thread(target=self._speak, args=(line,),
                                      daemon=True).start()
                 else:
                     # 没 key / 请求失败：只写日志，不往宠物气泡上弹错误
                     # （用户 2026-10-29：戳模型时只会显示错误 → 错误不再覆盖气泡）
                     err = getattr(self, "last_error", "") or "未知原因"
+                    if "超时" in err:
+                        self._show_reply("AI 思考超时。参考：" + self._template_reply(events, hand_names, snap))
                     print("AI 未接入：%s" % err, flush=True)
                     try:
                         with open(os.path.join(HERE, "logs",
@@ -1205,15 +1180,24 @@ class Companion:
                     except Exception:
                         pass
             finally:
+                self.on_thinking(False)
                 self._busy = False
 
-        threading.Thread(target=_work, daemon=True).start()
+        self._start_thinking(_work)
+
+    def _start_thinking(self, work):
+        self.on_thinking(True)
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except (OSError, RuntimeError):
+            self.on_thinking(False)
+            self._busy = False
+            raise
 
     def _end_prompt(self, win):
         """对局结束的告别语：输了鼓励，赢了按性格夸/嘲讽。"""
         lines = [
             "你是「鲸鲸」，二头身鲸鱼女仆娘，只输出一句话（不要加任何前缀或括号，比如不要写「（气泡）」）。",
-            "性格：%s" % _personality_text(),
         ]
         if win is None:
             lines.append("对局状态已结束，胜负未知，只说一句中性的陪伴语。")
@@ -1240,38 +1224,89 @@ class Companion:
         if hasattr(self, "_last_addr"):
             del self._last_addr
         win = False if life == 0 else None
-        if not self.cfg.get("use_llm"):
+        if not self._use_battle_model():
             return
         prompt = self._end_prompt(win)
         self._busy = True
         generation = self._generation
 
+        def is_current():
+            return not self._closed and generation == self._generation
+
         def publish(text):
-            if generation == self._generation:
+            if is_current():
                 self.on_text(text)
 
         def _work():
             try:
-                line = self._call_llm(
-                    prompt, on_chunk=publish)
-                if generation != self._generation:
+                line = self._reply_in_role(prompt, on_chunk=publish, is_current=is_current,
+                                           deadline=time.monotonic() + BATTLE_REPLY_SECONDS)
+                if not is_current():
                     return
                 if line:
-                    self.on_text(line)
+                    self._show_reply(line)
                     try:
                         threading.Thread(target=self._speak, args=(line,),
                                          daemon=True).start()
                     except Exception:
                         pass
             finally:
+                self.on_thinking(False)
                 self._busy = False
 
-        threading.Thread(target=_work, daemon=True).start()
+        self._start_thinking(_work)
+
+    def chat_reply(self,history,on_chunk=None):
+        """Attach an existing snapshot only for an explicit battle question."""
+        if self._closed:return None
+        self.cfg=load_config()
+        deadline = time.monotonic() + CHAT_REPLY_SECONDS
+        messages = self._confirm_role(deadline=deadline)
+        if messages is None:
+            return None
+        messages[0]["content"] += "\n" + companion_tactics.RULES + (
+                   "\n只使用本次问题和本次附带的场面判断当前回合；旧聊天里的资源不能当作当前数值。"
+                   "用户在本次明确提供的数值可用于计算，若与快照有冲突，提醒确认。")
+        recent=history[-21:]
+        last = recent[-1] if recent else {}
+        lesson = companion_tactics.lesson(str(last.get("content") or ""))
+        if lesson:
+            messages[0]["content"] += "\n对局教学参考：\n" + lesson
+        question = str(last.get("content") or "").strip()
+        inspect_scene = last.get("role") == "user" and re.match(
+            r"^(?:/对局(?=\s|$)|/?检查场面(?=[\s，。！？：,:!?]|$))", question)
+        if inspect_scene and self.cfg.get("enabled"):
+            snap = self._live()
+            if (snap and snap.get("handReady") and not snap.get("idle") and not snap.get("ended") and not snap.get("retire")
+                    and type(snap.get("at")) in (int, float)
+                    and 0 <= time.time() - snap["at"] / 1000 <= 6):
+                enemy = snap.get("enemy") or {}
+                enemy_pp = companion_tactics.resources(enemy)["pp"]
+                count = snap.get("opponentHandCount")
+                enemy_count = count if type(count) is int and 0 <= count <= 9 else "未知"
+                own_count = len(snap["hand"]) if isinstance(snap.get("hand"), list) else "未知"
+                from opponent_public import public_counts
+                revealed = "、".join(f"{_card_name(cid)}×{n}" for cid, n in public_counts(snap).items())
+                messages[0]["content"] += ("\n当前对局快照：\n" + self._battle_context(snap, [], include_roster=True)
+                    + f"\n我方手牌数{own_count}，对手手牌数{enemy_count}。"
+                    + "\n对手已公开的手牌：" + (revealed or ("无" if snap.get("opponentPublicHandReady") else "未知"))
+                    + "\n对手剩余能量/上限：" + ("%d/%d" % enemy_pp if enemy_pp else "未知")
+                    + "\n先说当前最值得做的一步，再说明目标、费用和备选；区分起始牌表、剩余牌库与已在手里的牌。")
+            else:
+                return "当前没有可用的对局快照。请在换牌结束、记牌器读到当前对局后，再发「检查场面」。"
+        elif inspect_scene:
+            return "请先在设置中启用陪玩，再发「检查场面」。"
+        while recent and recent[0].get("role")!="user":recent=recent[1:]
+        for item in recent:
+            if item.get("role") in ("user","assistant") and isinstance(item.get("content"),str):
+                messages.append({"role":item["role"],"content":item["content"][:6000]})
+        return self._call_llm("", timeout=(6,30), on_chunk=on_chunk,
+                              stream=True, messages=messages, deadline=deadline)
 
     def test_llm(self):
         """测试连接：短超时 + 短回复，别让用户等太久。"""
-        return self._call_llm("只回复两个字：在线", timeout=(4, 10),
-                              max_tokens=12, stream=False)
+        return self._reply_in_role("请按角色设定用一句简短的中文向玩家打招呼。", timeout=(4, 10),
+                              max_tokens=48, stream=False)
 
     def test_tts(self, text="陪玩语音测试，听得见吗？"):
         self._speak(text)

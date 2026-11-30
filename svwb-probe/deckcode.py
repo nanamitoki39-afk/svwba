@@ -52,6 +52,11 @@ def parse_header(code):
             CLASSES.get(cls, "职业%d" % cls))
 
 
+def header_ids(text):
+    match = _HEAD_RE.match(_find_code_line(text))
+    return tuple(map(int, match.groups())) if match else (None, None)
+
+
 def _find_code_line(text):
     """从 #...# 包裹的多行文本里找出 `模式.职业.` 开头的卡组码行。"""
     for line in (text or "").splitlines():
@@ -67,6 +72,15 @@ def _find_code_line(text):
 
 def parse_name(text):
     """卡组名：#巫师(2)# 这种自定义名优先；没有就用「模式·职业」（如 指定系列·巫师）。"""
+    headers = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if _HEAD_RE.match(line):
+            break
+        if line.startswith("#") and line.endswith("#"):
+            headers.append(line.strip("#").strip())
+    if len(headers) >= 3 and headers[1] in MODES.values() and headers[2] in CLASSES.values():
+        return headers[0]
     for line in (text or "").splitlines():
         line = line.strip()
         if line.startswith("#") and line.endswith("#") and len(line) > 2:

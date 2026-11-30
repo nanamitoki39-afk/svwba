@@ -29,7 +29,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
-ROOT = os.path.dirname(PKG)          # 包根（…\影之幻境助手-v0.1.0）
+ROOT = os.path.dirname(PKG)          # 包根（…\影之诗助手-v0.1.0）
 
 
 def _node_path():

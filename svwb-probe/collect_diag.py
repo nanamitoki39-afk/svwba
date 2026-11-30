@@ -45,7 +45,7 @@ def _load_version():
         with open(p, encoding="utf-8") as fh:
             return "v" + fh.read().strip()
     except Exception:
-        return "v1.1.4"
+        return "v1.1.5.1"
 
 
 VERSION = _load_version()
@@ -227,7 +227,11 @@ def collect(open_folder=True):
         log_files = []
         for pat in ("*.txt", "*.log", "*.json"):
             log_files.extend(glob.glob(os.path.join(LOGS, pat)))
-        for p in _recent(log_files, 40):
+        selected = _recent(log_files, 40)
+        discovery_log = os.path.join(LOGS, "game-discovery.json")
+        if os.path.isfile(discovery_log) and discovery_log not in selected:
+            selected.append(discovery_log)
+        for p in selected:
             put_file("日志/" + os.path.basename(p), p)
 
         # ② 数据（覆盖判定器输出 + 战绩 + 设置 + 位置）

@@ -346,7 +346,7 @@ def print_screen_info(info):
           % (info["gdi_w"], info["gdi_h"], info["phys_w"], info["phys_h"]))
     if info["phys_w"] and info["primary_w"] and \
             info["primary_w"] != info["phys_w"]:
-        print("⚠ 警告：GetSystemMetrics 与物理分辨率不一致，"
+        print("注意：GetSystemMetrics 与物理分辨率不一致，"
               "坐标可能被 DPI 虚拟化，截图会错位。", file=sys.stderr)
     elif info["phys_w"] and info["dpi"] and info["dpi"] != 96:
         print("坐标校验：进程拿到的是物理像素（%d DPI，1 逻辑像素 = %.2f 物理像素）"
@@ -398,7 +398,7 @@ def main(argv=None):
               % (info["vw"], info["vh"]), file=sys.stderr)
         return 2
     if not fully:
-        print("⚠ 警告：矩形部分超出屏幕，越界区域会是黑色（交集 %d,%d %dx%d）。"
+        print("注意：矩形部分超出屏幕，越界区域会是黑色（交集 %d,%d %dx%d）。"
               % inter, file=sys.stderr)
 
     out = os.path.abspath(args.out)

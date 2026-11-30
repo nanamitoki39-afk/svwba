@@ -1,54 +1,65 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-统一 DPI 感知（2026-10-18）
-
-不开 DPI 感知时，Windows 会把整个窗口**位图拉伸**（175% 缩放下字是糊的）。
-开之后 Tk 按真实分辨率渲染，字就清晰了；窗口/坐标要乘 SCALE 才能保持原来的观感大小。
-
-用法（每个 UI 进程的 main 里、**创建 Tk 之前**调用一次）：
-    import ui_dpi
-    ui_dpi.enable()
-    ...
-    width = int(300 * ui_dpi.SCALE)
-
-环境变量 SVWB_NO_DPI=1 可临时关闭（出问题时的退路）。
-"""
+"""Native DPI rendering shared by all assistant windows. Call before creating Tk."""
 import os
-
 SCALE = 1.0
 
-
 def enable():
-    """开启 DPI 感知，返回缩放系数（1.0 ~ 3.0）。"""
     global SCALE
     if os.environ.get("SVWB_NO_DPI") == "1":
         SCALE = 1.0
         return SCALE
     try:
         import ctypes
+        user = ctypes.windll.user32
+        accepted = False
         try:
-            # 2 = PROCESS_PER_MONITOR_DPI_AWARE（Win8.1+，文字按真实分辨率渲染）
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except Exception:
+            # Win10: render window borders/controls at native monitor pixels.
+            fn = user.SetProcessDpiAwarenessContext
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_bool
+            accepted = bool(fn(ctypes.c_void_p(-4)))  # PER_MONITOR_AWARE_V2
+        except (AttributeError, OSError):
+            pass
+        if not accepted:
             try:
-                ctypes.windll.user32.SetProcessDPIAware()
-            except Exception:
+                # HRESULT failures do not raise; explicitly inspect the result.
+                result = ctypes.windll.shcore.SetProcessDpiAwareness(2)
+                accepted = result == 0 or (result & 0xffffffff) == 0x80070005
+            except (AttributeError, OSError):
                 pass
-        try:
-            SCALE = float(ctypes.windll.user32.GetDpiForSystem()) / 96.0
-        except Exception:
-            SCALE = 1.0
-    except Exception:
+        if not accepted:
+            user.SetProcessDPIAware()
+        SCALE = float(user.GetDpiForSystem()) / 96.0
+    except (AttributeError, OSError):
         SCALE = 1.0
-    if not (1.0 <= SCALE <= 3.0):
+    if not .75 <= SCALE <= 4.0:
         SCALE = 1.0
     return SCALE
 
-
-def px(v):
-    """逻辑像素 → 物理像素（DPI 感知后要用）"""
+def configure_tk(root):
+    """Set font pixel density once per interpreter, before any custom fonts."""
+    if getattr(root, '_svwb_native_fonts', False):
+        return
+    dpi = 96.0 * SCALE
     try:
-        return int(round(float(v) * SCALE))
-    except Exception:
-        return int(v)
+        import ctypes
+        fn = ctypes.windll.user32.GetDpiForWindow
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.c_uint
+        dpi = float(fn(ctypes.c_void_p(root.winfo_id()))) or dpi
+    except (AttributeError, OSError):
+        pass
+    if os.environ.get('SVWB_NO_DPI') == '1':
+        return
+    root.tk.call('tk', 'scaling', dpi / 72.0)
+    import tkinter.font as fonts
+    # Cover dialogs/menus that omit an explicit font; preserve individual sizes.
+    for name in ('TkDefaultFont','TkTextFont','TkMenuFont','TkHeadingFont',
+                 'TkCaptionFont','TkSmallCaptionFont','TkIconFont','TkTooltipFont'):
+        try:
+            fonts.nametofont(name, root=root).configure(family='Microsoft YaHei UI')
+        except Exception:
+            pass
+    root._svwb_native_fonts = True
+
+def px(value):
+    return int(round(float(value) * SCALE))

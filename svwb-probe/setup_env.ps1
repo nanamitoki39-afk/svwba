@@ -43,6 +43,7 @@ $PyPath   = Join-Path $Probe 'python-path.txt'
 $NodePath = Join-Path $Probe 'node-path.txt'
 $LogDir   = Join-Path $Probe 'logs'
 $LogFile  = Join-Path $LogDir '环境检查.log'
+$MissingDepsPath = Join-Path $LogDir '依赖缺失.txt'
 $NodeDir  = Join-Path $Probe 'node'                # 随包 node（zip 解压到这里）
 
 $NodeZipVersion = 'v20.18.0'
@@ -61,12 +62,13 @@ if ($Force -or $RepairFrida) {
 # 注意：frida 是记牌器实时读取的核心，pygame/OpenGL/live2d 是 AI 陪玩的核心；
 # 但 pip 偶尔会因为网络/杀毒软件失败，所以只有 Pillow/NumPy 硬性阻止启动，
 # 其余缺失会明确告警并写日志，下次启动/「修复环境.bat」会自动重试。
+$PygameDep = @{ mod = 'pygame'; pkg = 'pygame'; name = 'pygame'; core = $false }
 $Deps = @(
     @{ mod = 'PIL';      pkg = 'pillow';    name = 'Pillow';    core = $true  },
     @{ mod = 'numpy';    pkg = 'numpy';     name = 'NumPy';     core = $true  },
     @{ mod = 'frida';    pkg = 'frida==17.26.2'; name = 'Frida'; core = $true },
     @{ mod = 'requests'; pkg = 'requests';  name = 'requests';  core = $false },
-    @{ mod = 'pygame';   pkg = 'pygame';    name = 'pygame';    core = $false },
+    $PygameDep,
     @{ mod = 'OpenGL';   pkg = 'PyOpenGL';  name = 'PyOpenGL';  core = $false },
     @{ mod = 'live2d';   pkg = 'live2d-py>=1.0.0'; name = 'live2d-py'; core = $false },
     @{ mod = 'edge_tts'; pkg = 'edge-tts';  name = 'edge-tts';  core = $false },
@@ -199,7 +201,44 @@ function Get-PyVersion($exe, $pre) {
     if ($parts.Length -lt 2) { return $null }
     $major = [int]$parts[0]; $minor = [int]$parts[1]
     if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 11)) { return $null }
+    if (-not (Test-PythonPlatform $exe $pre)) { return $null }
     return $ver
+}
+
+function Get-OsArch {
+    if ($env:PROCESSOR_ARCHITEW6432) { return $env:PROCESSOR_ARCHITEW6432 }
+    if ($env:PROCESSOR_ARCHITECTURE) { return $env:PROCESSOR_ARCHITECTURE }
+    return 'UNKNOWN'
+}
+
+function Test-SupportedOS {
+    $arch = Get-OsArch
+    if ($arch -eq 'x86') {
+        $msg = '当前是 32 位 Windows。影之诗助手需要 64 位 Windows（x64），无法在 32 位系统上安装或运行。请换用 64 位电脑。'
+        if ($Quick) { Log $msg; exit 1 }
+        Fatal 1 $msg
+    }
+}
+
+function Test-PythonPlatform($exe, $pre) {
+    # 只要 win-amd64 的 CPython。32 位 / ARM 原生 Python 装不上配套的 Frida / Node 组件。
+    # ARM64 系统可以通过 x64 模拟运行 amd64 版 Python，那种是通过的。
+    if (-not (Test-Path -LiteralPath $DepsCheck)) { return $true }
+    try {
+        $args2 = @()
+        if ($pre) { $args2 += $pre }
+        $args2 += @('-X', 'utf8', $DepsCheck, '--platform')
+        $out = & $exe @args2 2>&1
+        $code = $LASTEXITCODE
+        $tag = ''
+        if ($out) { $tag = ($out | Select-Object -Last 1).ToString().Trim() }
+        if ($code -eq 0) { return $true }
+        Log ("跳过不兼容的 Python：{0}（{1}）。需要 64 位 CPython 3.11+（win-amd64）。" -f $exe, $tag)
+        return $false
+    } catch {
+        Log ("检查 Python 架构失败：{0}，{1}" -f $exe, $_.Exception.Message)
+        return $false
+    }
 }
 
 function Find-Python {
@@ -402,8 +441,12 @@ function Get-MissingDeps($py, [string[]]$extra) {
         $out = ''
     }
     if ($LASTEXITCODE -eq 0) { return @() }
-    $out = $out -replace '^\s*MISSING:', ''
-    $names = @($out -split '\s+' | Where-Object { $_ })
+    # 只认 $Deps 里声明的模块名。第三方库 import 时打印到 stdout 的日志
+    # （例如 live2d-py >= 1.1.1 的 native "[I] Crash Handler installed"）
+    # 不能被当成"缺失的模块"，否则会去 pip 安装不存在的包、每次都白忙。
+    $out = $out -replace 'MISSING:', ' '
+    $valid = @($Deps | ForEach-Object { $_.mod })
+    $names = @($out -split '\s+' | Where-Object { $_ -and ($valid -contains $_) })
     if ($names.Count -eq 0) {
         if ($extra -contains "--spec") { return @("frida") }
         # 检查脚本自身失败（被杀毒拦截/编码问题）时，退回逐模块 import。
@@ -424,6 +467,7 @@ function Install-Pip($py, [string[]]$pkgs, [switch]$Mirror) {
     # --timeout/--retries：国内直连 PyPI 卡住时尽快失败，好切清华镜像。
     $a += @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
             '--no-cache-dir', '--prefer-binary', '--timeout', '30', '--retries', '1')
+    if ($pkgs -contains $PygameDep.pkg) { $a += '--only-binary=:all:' }
     if ($RepairFrida -and $pkgs -contains 'frida==17.26.2') { $a += '--force-reinstall' }
     if ($Mirror) {
         $a += @('--index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple')
@@ -431,7 +475,24 @@ function Install-Pip($py, [string[]]$pkgs, [switch]$Mirror) {
         $a += @('--index-url', 'https://pypi.org/simple')
     }
     $a += $pkgs
-    try { & $py.exe @a 2>$null | Out-Null } catch { }
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $py.exe @a 2>&1)
+        $status = $LASTEXITCODE
+        if ($status -ne 0) {
+            $lines = @($output | ForEach-Object { $_.ToString() })
+            $errors = @($lines | Where-Object { $_ -match '^\s*ERROR:' } | Select-Object -Last 2)
+            if (-not $errors) { $errors = @($lines | Select-Object -Last 2) }
+            $detail = ($errors -join ' | ') -replace 'https?://\S+', '<URL>'
+            Log ("pip 安装 {0} 失败（退出码 {1}）：{2}" -f ($pkgs -join ', '), $status, $detail)
+        }
+    } catch {
+        $detail = $_.Exception.Message -replace 'https?://\S+', '<URL>'
+        Log ("无法运行 pip 安装 {0}：{1}" -f ($pkgs -join ', '), $detail)
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
 }
 
 function Test-FridaLocal($py) {
@@ -449,7 +510,10 @@ function Save-PythonPath($py) {
 
 function Ensure-PyDeps($py) {
     $missing = @(Get-MissingDeps $py @())
-    if ($missing.Count -eq 0) { return $true }
+    if ($missing.Count -eq 0) {
+        Remove-Item -LiteralPath $MissingDepsPath -ErrorAction SilentlyContinue
+        return $true
+    }
 
     $pkgs = @()
     foreach ($m in $missing) {
@@ -499,7 +563,10 @@ function Ensure-PyDeps($py) {
         }
         $missing = @(Get-MissingDeps $py @())
     }
-    if ($missing.Count -eq 0) { return $true }
+    if ($missing.Count -eq 0) {
+        Remove-Item -LiteralPath $MissingDepsPath -ErrorAction SilentlyContinue
+        return $true
+    }
 
     $coreMissing = @()
     foreach ($m in $missing) {
@@ -518,9 +585,8 @@ function Ensure-PyDeps($py) {
     Say '  请联网后双击「修复环境.bat」再试一次。' 'Yellow'
     Log ("非核心依赖未装好：{0}" -f ($missing -join ','))
     try {
-        $missFile = Join-Path $LogDir '依赖缺失.txt'
         if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
-        Set-Content -LiteralPath $missFile -Value ($missing -join "`r`n") -Encoding UTF8
+        Set-Content -LiteralPath $MissingDepsPath -Value ($missing -join "`r`n") -Encoding UTF8
     } catch { }
     return $true
 }
@@ -544,6 +610,7 @@ if ($Quick) {
     # 启动.bat 每次启动都会先跑这个：**静默**、只探测、不安装。
     #   齐全 → exit 0（约 0.5~1 秒，用户感觉就是"秒开"）
     #   缺任何一样 → exit 1，启动.bat 再去跑完整的安装流程（那时才有输出）
+    Test-SupportedOS
     $qpy = Find-Python
     if (-not $qpy) { exit 1 }
     $qnode = Find-Node
@@ -561,12 +628,13 @@ Say '============================================================' 'DarkGray'
 Say '  影之幻境助手 · 运行环境检查' 'Cyan'
 Say '============================================================' 'DarkGray'
 Log '==== 环境检查开始 ===='
+Test-SupportedOS
 
 $pairRequested = $Force -or $RepairFrida
 $pairReport = Join-Path $Root 'Frida配对说明.txt'
 if ($pairRequested) {
     $osArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    @("影之诗助手 v1.1.4 · Frida 配对说明", "Windows：$([Environment]::OSVersion.VersionString)；架构：$osArch",
+    @("影之诗助手 v1.1.5 · Frida 配对说明", "Windows：$([Environment]::OSVersion.VersionString)；架构：$osArch",
       "尚未完成 Python 检查。若自动安装失败，请在支持 x64 的 Windows 上安装 CPython 3.12 (64-bit)。",
       "下载：https://www.python.org/downloads/windows/", "装好后再次双击「修复环境.bat」。") |
         Set-Content -LiteralPath $pairReport -Encoding UTF8
@@ -576,10 +644,14 @@ if (-not $py) {
     if ($Check) { Fatal 2 '缺少 Python 3.11+（只检查模式，未安装）' }
     $py = Install-Python
     if (-not $py) {
-        Fatal 2 ("没能自动安装 Python。请手动安装：{0}`n安装时勾选 Add python.exe to PATH，装好后再双击「修复环境.bat」。" -f 'https://www.python.org/downloads/')
+        Fatal 2 ("没能自动安装 64 位 Python 3.11+。请从 {0} 下载 Windows installer (64-bit)，安装时勾选 Add python.exe to PATH，装好后再双击「修复环境.bat」。`n不要使用 32 位或 Windows ARM 原生安装包；ARM64 电脑请安装 x64 版 Python（可在模拟下运行）。" -f 'https://www.python.org/downloads/windows/')
     }
 }
 Say ("  Python：{0}  {1}  [{2}]" -f $py.exe, $py.version, $py.from) 'Green'
+if ([version]$py.version -ge [version]'3.14') {
+    # pygame-ce ships a matching Windows wheel and still imports as pygame.
+    $PygameDep.pkg = 'pygame-ce'
+}
 
 if ($pairRequested) {
     $a = @($py.pre | Where-Object { $_ }) + @('-X','utf8',(Join-Path $Probe 'frida_pair.py'))
@@ -619,7 +691,7 @@ if ($Check) {
 
 if (-not (Ensure-PyDeps $py)) {
     if (@(Get-MissingDeps $py @()) -contains "frida") { Fatal 5 "Frida 在线安装失败。请双击同目录的「修复环境.bat」，按生成的 Frida配对说明.txt 操作。" }
-    Fatal 4 ("依赖库没装好。请手动执行：`n  `"{0}`" -m pip install pillow numpy frida pygame PyOpenGL live2d-py requests edge-tts" -f $py.exe)
+    Fatal 4 ("依赖库没装好。请手动执行：`n  `"{0}`" -m pip install pillow numpy frida {1} PyOpenGL live2d-py requests edge-tts" -f $py.exe, $PygameDep.pkg)
 }
 if (-not (Test-FridaLocal $py)) {
     Fatal 5 'Frida 未能读取本机测试进程。请检查安全软件的拦截记录，再双击同目录的「修复环境.bat」查看配对说明。'
@@ -641,6 +713,12 @@ try {
 
 # 就绪标记：下次启动直接跳过检查
 try {
+    $pygamePackage = $PygameDep.pkg
+    $pygameVersion = Get-PipVersion $py $pygamePackage
+    if ($pygameVersion -eq '?') {
+        $pygamePackage = if ($pygamePackage -eq 'pygame') { 'pygame-ce' } else { 'pygame' }
+        $pygameVersion = Get-PipVersion $py $pygamePackage
+    }
     $info = [ordered]@{
         ready          = $true
         at             = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
@@ -651,7 +729,8 @@ try {
         pillow         = (Get-PipVersion $py 'pillow')
         numpy          = (Get-PipVersion $py 'numpy')
         frida          = (Get-PipVersion $py 'frida')
-        pygame         = (Get-PipVersion $py 'pygame')
+        pygame         = $pygameVersion
+        pygame_package = if ($pygameVersion -ne '?') { $pygamePackage } else { $null }
         pyopengl       = (Get-PipVersion $py 'PyOpenGL')
         live2d         = (Get-PipVersion $py 'live2d-py')
         requests       = (Get-PipVersion $py 'requests')

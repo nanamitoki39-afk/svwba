@@ -85,5 +85,14 @@
     "source_subtitle_errors_corrected": 2,
     "method": "视频卡名与中日字幕、原生语音包及视频音轨比对；全量语音识别辅助定位，异常画面人工复核",
     "live_game_verified": false
-  }
+  },
+  "pack_translation_sources": [
+    {
+      "pack": "花醉游戏",
+      "author": "花岚天音Amane",
+      "video_url": "https://www.bilibili.com/video/BV1tAwTzHEa2/",
+      "author_url": "https://space.bilibili.com/3691001216502653/",
+      "title": "影之诗卡牌语音翻译——【花醉游戏】"
+    }
+  ]
 }

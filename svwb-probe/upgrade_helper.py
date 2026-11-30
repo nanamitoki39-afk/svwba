@@ -8,10 +8,10 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION_DIR = re.compile(r"影之诗助手-v(\d+)\.(\d+)\.(\d+)")
+VERSION_DIR = re.compile(r"影之诗助手-v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?")
 DATA = ("gamedata/user_decks.json", "gamedata/user_deck.json",
         "logs/battle_result.json", "logs/history.json", "logs/console-settings.json",
-        "logs/console-pos.json", "pet_config.json")
+        "logs/console-pos.json", "pet_config.json", "pet_models.json", "logs/splash-gallery.json")
 
 
 def profile(probe):
@@ -43,12 +43,12 @@ def migrate_version(root, check=False):
     match = VERSION_DIR.fullmatch(root.name)
     if not match or marker.exists():
         return
-    current = tuple(map(int, match.groups()))
+    current = tuple(int(part) for part in match.groups() if part is not None)
     candidates = []
     for old in root.parent.iterdir():
         m = VERSION_DIR.fullmatch(old.name)
         if m and old.is_dir() and old.resolve() == old and (old / "svwb-probe/app.py").is_file():
-            version = tuple(map(int, m.groups()))
+            version = tuple(int(part) for part in m.groups() if part is not None)
             if version < current:
                 candidates.append((version, old))
     if not candidates:

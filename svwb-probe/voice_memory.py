@@ -102,6 +102,8 @@ def locate_audio_manager(handle, cancel):
         for base, data in chunks(handle, ranges, time.monotonic()+35, 16*1024**3):
             if cancel.is_set():
                 raise InterruptedError()
+            if not memory.process_alive(handle):
+                return
             yield base, data
             cancel.wait(.002)
     for ranges in (mapped, private):
@@ -255,10 +257,12 @@ class VoiceWorker(threading.Thread):
             self.output.put_nowait(item)
 
     def run(self):
+        report_status("starting")
         while not self.cancel.is_set():
             handle=None
             try:
                 if not self.catalog.ready:
+                    report_status("catalog_unavailable")
                     self.cancel.wait(1);continue
                 pid,_=processes.find_game_pid()
                 if not pid:
@@ -266,6 +270,7 @@ class VoiceWorker(threading.Thread):
                     self.cancel.wait(1);continue
                 handle=memory.open_process(pid)
                 if not handle:
+                    report_status("open_process_failed", pid=pid)
                     self.cancel.wait(2);continue
                 report_status("locating", pid=pid)
                 manager=cached_manager(handle,pid) or locate_audio_manager(handle,self.cancel)
@@ -276,7 +281,8 @@ class VoiceWorker(threading.Thread):
                 report_status("ready", pid=pid, manager=hex(manager))
                 tracker=PlaybackTracker()
                 failures=0
-                while not self.cancel.is_set() and self.catalog.ready:
+                while (not self.cancel.is_set() and self.catalog.ready
+                       and memory.process_alive(handle)):
                     records=read_voice_pool(handle,manager)
                     failures=failures+1 if records is None else 0
                     if failures>40:

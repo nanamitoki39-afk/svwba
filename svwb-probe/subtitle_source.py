@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tkinter as tk
+import traceback
 
 SETTINGS = Path(__file__).resolve().parent / "logs/card-subtitle-window.json"
 
@@ -20,15 +21,10 @@ _WINDOW = None
 
 
 def _find_subtitle_window():
-    """字幕窗挂在记牌器窗口里（deck_tracker._OPEN[0].card_subtitles）。"""
+    """返回控制台持有的字幕窗。"""
     if _WINDOW is not None and not _WINDOW.closed:
         return _WINDOW
-    try:
-        import deck_tracker
-        w = deck_tracker._OPEN[0]
-        return getattr(w, "card_subtitles", None) if w is not None else None
-    except Exception:
-        return None
+    return None
 
 
 def ensure_window(parent):
@@ -40,16 +36,20 @@ def ensure_window(parent):
     from card_subtitles import SubtitleWindow
     # Use the console's Tk root so closing a tracker cannot destroy the live layer.
     _WINDOW = SubtitleWindow(parent._root())
+    print("卡牌字幕窗口已就绪", flush=True)
     return _WINDOW
 
 
 def watch_live(root):
-    import stream_settings
-    def changed(enabled):
-        if enabled:
-            set_enabled(True)
-            ensure_window(root)._stream_mode(True)
-    stream_settings.watch(root, changed)
+    # The caption window watches stream mode itself. Listening is independent.
+    def start_enabled_subtitles():
+        if is_enabled():
+            try:
+                ensure_window(root)
+            except Exception:
+                print("卡牌字幕启动失败", flush=True)
+                traceback.print_exc()
+    root.after_idle(start_enabled_subtitles)
 
 
 def open_style_settings(parent):
@@ -71,7 +71,10 @@ def is_enabled():
         return True
 
 
-def set_enabled(enabled):
+def set_enabled(enabled, parent=None):
+    window = _find_subtitle_window()
+    if enabled and window is None and parent is not None:
+        window = ensure_window(parent)
     options = {}
     try:
         options = json.loads(SETTINGS.read_text(encoding="utf-8-sig"))
@@ -84,7 +87,6 @@ def set_enabled(enabled):
     temporary = SETTINGS.with_suffix(".tmp")
     temporary.write_text(json.dumps(options, ensure_ascii=False, indent=1), encoding="utf8")
     temporary.replace(SETTINGS)
-    window = _find_subtitle_window()
     if window is not None:
         window.apply_options({"enabled": bool(enabled)})
 
@@ -111,9 +113,9 @@ def build_panel(parent, font, bg="#171c25", fg="#efe9dc", dim="#9aa7a0",
         timer[0] = parent.after(1000, refresh)
     def toggle_caption():
         try:
-            set_enabled(not is_enabled())
+            set_enabled(not is_enabled(), parent=parent)
             toggle.config(text="关闭字幕" if is_enabled() else "开启字幕")
-        except OSError as exc:
+        except (OSError, RuntimeError, tk.TclError) as exc:
             from tkinter import messagebox
             messagebox.showerror("字幕设置未保存", str(exc), parent=parent)
     def cleanup(event):
@@ -124,15 +126,32 @@ def build_panel(parent, font, bg="#171c25", fg="#efe9dc", dim="#9aa7a0",
     toggle.bind("<Destroy>", cleanup, add="+")
     refresh()
     authorized = data.get("authorization_status") == "authorized"
-    tk.Label(heading, text="已授权" if authorized else "授权状态未设置",
+    authorization = "已授权" if authorized else "授权状态未设置"
+    if authorized and data.get("pack_translation_sources"):
+        authorization = "原字幕来源已授权"
+    tk.Label(heading, text=authorization,
              bg=bg, fg=green if authorized else dim, font=font).pack(side="right",
                                                                    padx=(0, 8))
+    details = []
     author = data.get("author")
     label = "台词翻译来源：B站 UP 主「%s」" % author if author else "台词翻译来源：待设置"
-    tk.Label(panel, text=label, bg=bg, fg=gold, font=font,
-             anchor="w", justify="left", wraplength=360).pack(fill="x", padx=8)
-    tk.Label(panel, text="屏幕高度 75% 居中 · 中文在上，日文较小 · "
-                         "字体/颜色/字号/描边可在「字幕样式」里改",
-             bg=bg, fg=dim, font=font, anchor="w",
-             justify="left", wraplength=360).pack(fill="x", padx=8, pady=(3, 2))
+    details.append((label, gold))
+    for pack in data.get("pack_translation_sources", []):
+        if isinstance(pack, dict) and pack.get("pack") and pack.get("author"):
+            details.append((f"《{pack['pack']}》卡包翻译来源 · B站 UP 主「{pack['author']}」", gold))
+    details.append(("默认位置为屏幕高度 75% · 中文在上，日文较小", dim))
+    labels = []
+    for text, color in details:
+        label = tk.Label(panel, text=text, bg=bg, fg=color, font=font,
+                         anchor="w", justify="left", wraplength=380)
+        label.pack(fill="x", padx=10, pady=(1, 2))
+        labels.append(label)
+
+    def fit_text(event):
+        width = max(140, event.width - 22)
+        for label in labels:
+            if int(label.cget("wraplength")) != width:
+                label.configure(wraplength=width)
+
+    panel.bind("<Configure>", fit_text, add="+")
     return panel

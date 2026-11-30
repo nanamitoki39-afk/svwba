@@ -1,63 +1,71 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """AI 陪玩设置窗口（独立，可被记牌器/宠物共用）。"""
+import os
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 import companion
+import companion_personas as personas
 
-BG = "#0f1420"
-BG2 = "#1d2433"
-FG = "#e8edf7"
-GOLD = "#f2c66d"
-GOLD2 = "#9aa7bd"
-DIM = "#8b95a8"
+BG = "#12161d"
+BG2 = "#171c25"
+FG = "#efe9dc"
+GOLD = "#c9a86a"
+GOLD2 = "#b6a075"
+DIM = "#9aa7a0"
 FONT = ("Microsoft YaHei UI", 9)
 
 
-def _dark_title(win):
-    """Windows 10/11：系统标题栏改成暗色（窗口显示后再设置才能拿到最终 HWND）。"""
-    def _apply():
-        try:
-            import ctypes
-            hwnd = (ctypes.windll.user32.GetParent(win.winfo_id())
-                    or win.winfo_id())
-            v = ctypes.c_int(1)
-            for attr in (20, 19):
-                try:
-                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                        hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-    try:
-        win.after(150, _apply)
-    except Exception:
-        pass
-
-
 def open_settings(parent=None):
+    from ui_theme import divider, focus_dialog
+    existing = focus_dialog(parent, "AI 陪玩设置")
+    if existing is not None:
+        return existing
     cfg = companion.load_config()
     win = tk.Toplevel(parent) if parent is not None else tk.Tk()
     win.title("AI 陪玩设置")
+    from page_artwork import settings_page
+    settings_page(win)
     win.configure(bg=BG)
-    _dark_title(win)
     try:
         win.attributes("-topmost", True)
     except Exception:
         pass
-    # 功能窗口统一半透明（用户 2026-10-29 要求）
+    # Keep input fields and dropdowns opaque while the settings are open.
     try:
-        win.attributes("-alpha", 0.9)
+        win.attributes("-alpha", 1.0)
     except Exception:
         pass
 
-    pad = tk.Frame(win, bg=BG)
-    pad.pack(fill="both", expand=True, padx=12, pady=10)
+    scale = win.winfo_fpixels("1i") / 96
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    width, height = min(round(520 * scale), sw - 40), min(round(650 * scale), sh - 98)
+    win.geometry(f"{width}x{height}")
+    win.minsize(min(430, width), min(380, height))
+    from page_artwork import scroll_background
+    area = tk.Frame(win, bg=BG)
+    area.pack(fill="both", expand=True, padx=12, pady=8)
+    canvas = tk.Canvas(area, bg=BG, bd=0, highlightthickness=0)
+    canvas._art_surface_canvas = True
+    scroll = ttk.Scrollbar(area, command=canvas.yview)
+    scroll.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    scroll_view = scroll_background(canvas, scroll)
+    pad = tk.Frame(canvas, bg=BG)
+    content = canvas.create_window(0, 0, window=pad, anchor="nw")
+    pad.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox(content)))
+    canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content, width=event.width))
+    win.bind("<MouseWheel>", lambda event: scroll_view("scroll", -int(event.delta / 120) * 3, "units"), add="+")
     vars_ = {}
+    def section(title):
+        divider(pad).pack(fill="x", pady=(5, 2))
+        tk.Label(pad, text=title, bg=BG, fg=GOLD, font=(*FONT, "bold"),
+                 anchor="w").pack(fill="x", pady=(0, 4))
 
+    section("模型服务")
     # 提供商预设：选中后自动填 base_url / model
     prov_var = tk.StringVar(value=cfg.get("provider") or "自定义")
 
@@ -91,12 +99,9 @@ def open_settings(parent=None):
     tk.Label(f0, text="提供商", bg=BG, fg=GOLD2, font=FONT, width=8,
              anchor="w").pack(side="left")
     prov_names = list(companion.PROVIDERS.keys())
-    pm = tk.OptionMenu(f0, prov_var, "自定义", *prov_names,
-                       command=_apply_provider)
-    pm.config(bg=BG2, fg=FG, relief="flat", bd=0, font=FONT,
-              highlightthickness=0)
-    pm["menu"].config(bg=BG, fg=FG, activebackground=BG2,
-                      activeforeground=GOLD, font=FONT)
+    pm = ttk.Combobox(f0, textvariable=prov_var, values=("自定义", *prov_names),
+                      state="readonly", style="Companion.TCombobox", font=FONT)
+    pm.bind("<<ComboboxSelected>>", lambda _: _apply_provider(prov_var.get()))
     pm.pack(side="left", fill="x", expand=True)
 
     def row(label, key, show=""):
@@ -105,8 +110,7 @@ def open_settings(parent=None):
         tk.Label(f, text=label, bg=BG, fg=GOLD2, font=FONT, width=8,
                  anchor="w").pack(side="left")
         v = tk.StringVar(value=str(cfg.get(key) or ""))
-        tk.Entry(f, textvariable=v, bg=BG2, fg=FG, insertbackground=FG,
-                 relief="flat", font=FONT, show=show).pack(
+        ttk.Entry(f, textvariable=v, style="Companion.TEntry", font=FONT, show=show).pack(
             side="left", fill="x", expand=True)
         vars_[key] = v
 
@@ -119,26 +123,8 @@ def open_settings(parent=None):
     tk.Label(f_model, text="模型", bg=BG, fg=GOLD2, font=FONT, width=8,
              anchor="w").pack(side="left")
     model_var = tk.StringVar(value=str(cfg.get("model") or ""))
-    # ttk Combobox 默认白底白字看不清 → 配深色样式
-    try:
-        _style = ttk.Style(win)
-        try:
-            _style.theme_use("clam")
-        except Exception:
-            pass
-        _style.configure("Dark.TCombobox", fieldbackground=BG2,
-                         background=BG2, foreground=FG,
-                         selectbackground=BG2, selectforeground=FG,
-                         arrowcolor=GOLD2, insertcolor=FG,
-                         bordercolor=BG2, lightcolor=BG2, darkcolor=BG2)
-        _style.map("Dark.TCombobox",
-                   fieldbackground=[("readonly", BG2), ("disabled", BG2)],
-                   foreground=[("readonly", FG), ("disabled", GOLD2)])
-    except Exception:
-        pass
     model_cb = ttk.Combobox(f_model, textvariable=model_var, values=[],
-                            font=FONT, style="Dark.TCombobox")
-    model_cb.configure(background=BG2, foreground=FG)
+                            style="Companion.TCombobox", font=FONT)
     model_cb.pack(side="left", fill="x", expand=True)
 
     # 历史 API：选一个用过的配置，直接填回 provider/base_url/model/key
@@ -153,7 +139,7 @@ def open_settings(parent=None):
         hist_var = tk.StringVar(value="")
         hist_cb = ttk.Combobox(f_hist, textvariable=hist_var,
                                values=_hist_labels, state="readonly",
-                               font=FONT, style="Dark.TCombobox")
+                               style="Companion.TCombobox", font=FONT)
         hist_cb.pack(side="left", fill="x", expand=True)
 
         def _pick_hist(*_a):
@@ -184,6 +170,7 @@ def open_settings(parent=None):
     if _cur and _cur.get("models"):
         model_cb["values"] = list(_cur["models"])
 
+    section("陪玩模型")
     # 模型大小（宠物窗口尺寸，200/260/340）
     f_size = tk.Frame(pad, bg=BG)
     f_size.pack(fill="x", pady=2)
@@ -194,120 +181,64 @@ def open_settings(parent=None):
         _sizes = list(_pv.SIZES)
         _cur_size = int(_pv.load_cfg().get("size") or _pv.DEFAULT_SIZE)
     except Exception:
-        _sizes, _cur_size = list(_pv.SIZES), _pv.DEFAULT_SIZE
+        _sizes, _cur_size = [200, 260, 340, 480], 340
     size_var = tk.StringVar(value=str(_cur_size))
     size_cb = ttk.Combobox(f_size, textvariable=size_var,
                            values=[str(s) for s in _sizes], state="readonly",
-                           font=FONT, style="Dark.TCombobox")
+                           style="Companion.TCombobox", font=FONT)
     size_cb.pack(side="left", fill="x", expand=True)
     tk.Label(pad, text="（保存后宠物立即生效）", bg=BG, fg=DIM,
              font=FONT, anchor="w").pack(fill="x", pady=(0, 2))
 
-    def open_expression_keys():
-        import os
-        exp_dir = os.path.join(companion.HERE, "_l2d")
-        names = sorted(os.path.basename(x)[:-len(".exp3.json")]
-                       for x in __import__("glob").glob(os.path.join(exp_dir, "*.exp3.json")))
-        try:
-            import pet_view as pv
-            pcfg = pv.load_cfg()
-            current = dict(pcfg.get("expression_keys") or {})
-        except Exception:
-            pcfg, current = {}, {}
-        chars = list("1234567890abcdefghijklmnopqrstuvwxyz") + ["f%d" % i for i in range(1, 9)]
-        defaults = {chars[i]: name for i, name in enumerate(names) if i < len(chars)}
-        dlg = tk.Toplevel(win)
-        dlg.title("模型表情快捷键（Alt+键）")
-        dlg.configure(bg=BG)
-        dlg.geometry("460x580")
-        dlg.attributes("-topmost", True)
-        outer = tk.Frame(dlg, bg=BG)
-        outer.pack(fill="both", expand=True, padx=10, pady=8)
-        tk.Label(outer, text="44 个原生表情。点击输入框后按数字/字母或 F1–F8；游戏中按 Alt+键触发。Delete 清空。",
-                 bg=BG, fg=DIM, font=FONT, wraplength=425, justify="left").pack(fill="x", pady=(0, 6))
-        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
-        sb = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        body = tk.Frame(canvas, bg=BG)
-        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        win_item = canvas.create_window((0, 0), window=body, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_item, width=e.width))
-        canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        vars_ = {}
-        for name in names:
-            row = tk.Frame(body, bg=BG)
-            row.pack(fill="x", pady=1)
-            tk.Label(row, text=name, bg=BG, fg=FG, font=FONT,
-                     anchor="w").pack(side="left", fill="x", expand=True)
-            key = next((k for k, v in current.items() if v == name),
-                       next((k for k, v in defaults.items() if v == name), ""))
-            var = tk.StringVar(value=key)
-            entry = tk.Entry(row, textvariable=var, width=6, justify="center",
-                             bg=BG2, fg=FG, insertbackground=FG,
-                             relief="flat", font=FONT)
-            entry.pack(side="right", padx=3)
-            def capture(event, target=var):
-                if event.keysym in ("BackSpace", "Delete"):
-                    target.set("")
-                    return "break"
-                keyname = event.keysym.lower()
-                if len(keyname) == 1 and keyname.isalnum():
-                    target.set(keyname)
-                elif keyname.startswith("f") and keyname[1:].isdigit():
-                    target.set(keyname)
-                return "break"
-            entry.bind("<KeyPress>", capture)
-            vars_[name] = var
-
-        def save_keys():
-            assigned = {}
-            for name, var in vars_.items():
-                key = var.get().strip().lower()
-                if not key:
-                    continue
-                if key in assigned:
-                    messagebox.showerror("快捷键重复",
-                        "Alt+%s 同时绑定「%s」和「%s」" % (key, assigned[key], name),
-                        parent=dlg)
-                    return
-                assigned[key] = name
-            try:
-                pcfg["expression_keys"] = assigned
-                pv.save_cfg(pcfg)
-                dlg.destroy()
-            except Exception as e:
-                messagebox.showerror("保存失败", str(e), parent=dlg)
-
-        def reset_keys():
-            for name, var in vars_.items():
-                var.set(next((k for k, v in defaults.items() if v == name), ""))
-        bar = tk.Frame(outer, bg=BG)
-        bar.pack(fill="x", pady=(6, 0))
-        tk.Button(bar, text="恢复默认", command=reset_keys, bg=BG2, fg=FG,
-                  relief="flat", padx=10).pack(side="left")
-        tk.Button(bar, text="保存", command=save_keys, bg=GOLD, fg="#111",
-                  relief="flat", padx=12).pack(side="right")
-
-    tk.Button(pad, text="模型表情快捷键…", command=open_expression_keys,
+    from pet_model_settings import open_editor
+    tk.Button(pad, text="陪玩模型与快捷键…", command=lambda: open_editor(win),
               bg=BG2, fg=GOLD, relief="flat", bd=0, padx=10, pady=4,
               font=FONT, cursor="hand2").pack(fill="x", pady=(4,2))
 
-    # 性格（三种，都不嘲讽主人）
     f_pers = tk.Frame(pad, bg=BG)
     f_pers.pack(fill="x", pady=2)
     tk.Label(f_pers, text="性格", bg=BG, fg=GOLD2, font=FONT, width=8,
              anchor="w").pack(side="left")
-    _pers_ids = list(companion.PERSONALITIES.keys())
-    _pers_labels = [companion.PERSONALITIES[p][0] for p in _pers_ids]
-    _cur_p = cfg.get("personality")
-    if _cur_p not in companion.PERSONALITIES:
-        _cur_p = "gentle"
-    pers_var = tk.StringVar(value=companion.PERSONALITIES[_cur_p][0])
+    profiles = personas.choices()
+    current_profile = cfg.get("personality")
+    pers_var = tk.StringVar(value=profiles.get(current_profile, profiles["gentle"])[0])
+
+    def selected_profile():
+        return next((key for key, (label, _) in profiles.items()
+                     if label == pers_var.get()), "gentle")
+
+    def refresh_profiles(key=None):
+        nonlocal profiles
+        key = key or selected_profile()
+        profiles = personas.choices()
+        pers_cb.configure(values=[label for label, _ in profiles.values()])
+        pers_var.set(profiles.get(key, profiles["gentle"])[0])
+
     pers_cb = ttk.Combobox(f_pers, textvariable=pers_var,
-                           values=_pers_labels, state="readonly",
-                           font=FONT, style="Dark.TCombobox")
+                           values=[label for label, _ in profiles.values()],
+                           state="readonly", postcommand=refresh_profiles,
+                           style="Companion.TCombobox", font=FONT)
     pers_cb.pack(side="left", fill="x", expand=True)
+    pers_cb.bind("<FocusIn>", lambda _event: refresh_profiles(), add="+")
+
+    def edit_persona(from_base=False):
+        try:
+            source = selected_profile()
+            if from_base or source in personas.BUILTINS:
+                key, path = personas.new_profile(None if from_base else source)
+                refresh_profiles(key)
+            else:
+                path = personas.directory() / f"{source}.txt"
+            os.startfile(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("性格设定", str(exc), parent=win)
+
+    f_persona_files = tk.Frame(pad, bg=BG)
+    f_persona_files.pack(fill="x", pady=(2, 4))
+    for label, action in (("修改设定文件…", edit_persona),
+                          ("从基础新建…", lambda: edit_persona(True))):
+        tk.Button(f_persona_files, text=label, command=action, bg=BG2, fg=GOLD,
+                  relief="flat", font=FONT, cursor="hand2").pack(side="left", padx=(0, 5))
 
     # 宠物帧率：低帧率省 CPU/GPU（打字延迟时调低）
     f_fps = tk.Frame(pad, bg=BG)
@@ -323,11 +254,12 @@ def open_settings(parent=None):
     fps_var = tk.StringVar(value=str(_cur_fps))
     fps_cb = ttk.Combobox(f_fps, textvariable=fps_var,
                           values=[str(f) for f in _fps_choices],
-                          state="readonly", font=FONT, style="Dark.TCombobox")
+                          state="readonly", style="Companion.TCombobox", font=FONT)
     fps_cb.pack(side="left", fill="x", expand=True)
     tk.Label(pad, text="（卡顿/打字延迟时选低帧率；保存后立即生效）", bg=BG,
              fg=DIM, font=FONT, anchor="w").pack(fill="x", pady=(0, 2))
 
+    section("语音与启用")
     ttsv = tk.BooleanVar(value=bool(cfg.get("tts_enabled")))
     f1 = tk.Frame(pad, bg=BG)
     f1.pack(fill="x", pady=3)
@@ -344,11 +276,8 @@ def open_settings(parent=None):
     cur = cfg.get("voice") or voice_ids[0]
     vv = tk.StringVar(value=voice_names[voice_ids.index(cur)]
                       if cur in voice_ids else voice_names[0])
-    om = tk.OptionMenu(f2, vv, *voice_names)
-    om.config(bg=BG2, fg=FG, relief="flat", bd=0, font=FONT,
-              highlightthickness=0)
-    om["menu"].config(bg=BG, fg=FG, activebackground=BG2,
-                      activeforeground=GOLD, font=FONT)
+    om = ttk.Combobox(f2, textvariable=vv, values=voice_names, state="readonly",
+                      style="Companion.TCombobox", font=FONT)
     om.pack(side="left", fill="x", expand=True)
 
     enabledv = tk.BooleanVar(value=bool(cfg.get("enabled")))
@@ -358,27 +287,24 @@ def open_settings(parent=None):
                    bg=BG, fg=FG, selectcolor=BG2, activebackground=BG,
                    font=FONT).pack(side="left")
 
+    def api_form_config():
+        return dict(cfg,
+                    api_key=vars_["api_key"].get().strip(),
+                    base_url=vars_["base_url"].get().strip(),
+                    model=model_var.get().strip(),
+                    personality=selected_profile(),
+                    provider=prov_var.get())
+
     def do_save():
         # 先从 Tk 主线程采集表单值，再把所有文件读写放后台执行。
         try:
-            new_cfg = dict(cfg)
-            new_cfg["api_key"] = vars_["api_key"].get().strip()
-            new_cfg["base_url"] = vars_["base_url"].get().strip() or cfg["base_url"]
-            new_cfg["model"] = model_var.get().strip() or cfg["model"]
+            refresh_profiles()
+            new_cfg = api_form_config()
             new_cfg["tts_enabled"] = bool(ttsv.get())
             new_cfg["enabled"] = bool(enabledv.get())
-            new_cfg["provider"] = prov_var.get()
             new_cfg["voice"] = voice_ids[voice_names.index(vv.get())]
-            for pid, (label, _text) in companion.PERSONALITIES.items():
-                if label == pers_var.get():
-                    new_cfg["personality"] = pid
-                    break
             new_size, new_fps = int(size_var.get()), int(fps_var.get())
             old_pers = cfg.get("personality")
-            for pid, (label, _text) in companion.PERSONALITIES.items():
-                if label == pers_var.get():
-                    new_cfg["personality"] = pid
-                    break
         except Exception as e:
             messagebox.showerror("保存失败", "设置内容无效：%s" % e, parent=win)
             return
@@ -413,13 +339,8 @@ def open_settings(parent=None):
                                 }
                                 line = _LINES.get(new_cfg.get("personality"),
                                                   "换好啦～")
-                                import json as _json
-                                pcmd = os.path.join(companion.HERE, "logs", "_pet_cmd.json")
-                                tmp = pcmd + ".tmp"
-                                with open(tmp, "w", encoding="utf-8") as fh:
-                                    _json.dump({"say": line, "at": time.time()}, fh,
-                                               ensure_ascii=False)
-                                os.replace(tmp, pcmd)
+                                from pet_models import send_reply_cue
+                                send_reply_cue(line, show=True)
                         except Exception:
                             pass
                         win.destroy()
@@ -447,17 +368,28 @@ def open_settings(parent=None):
             _work()
 
     def do_test_ai():
+        # Capture Tk values before starting the worker. Testing does not save them.
+        refresh_profiles()
+        test_cfg = api_form_config()
+        if not test_cfg["api_key"]:
+            messagebox.showerror("测试 AI", "请先在本窗口填写 API Key。", parent=win)
+            return
+
         def _work():
             timing = {}
+            c = None
             try:
                 c = companion.Companion()
-                c.cfg = companion.load_config()
+                c.cfg = test_cfg
                 line = c.test_llm()
                 err = getattr(c, "last_error", "") or "未知原因"
                 timing = getattr(c, "timing", {}) or {}
             except Exception as e:
                 line, err = None, "测试请求异常：%s" % str(e)
-                timing = getattr(locals().get("c", None), "timing", {}) or {}
+                timing = getattr(c, "timing", {}) or {}
+            finally:
+                if c is not None:
+                    c.close()
             def _show():
                 try:
                     api_first = timing.get("api_first_byte")
@@ -480,13 +412,14 @@ def open_settings(parent=None):
         threading.Thread(target=_work, daemon=True).start()
 
     # 模型来源（使用说明里写的那段）
-    tk.Label(pad, text="模型来源：鲸鱼娘 Live2D 模型为 CC BY-NC-SA 4.0（非商用），"
+    divider(pad).pack(fill="x", pady=(5, 1))
+    tk.Label(pad, text="内置模型来源：鲸鱼娘 Live2D 模型为 CC BY-NC-SA 4.0（非商用），"
                        "作者为 B 站「氵六青」。",
              bg=BG, fg=DIM, font=FONT, justify="left", anchor="w",
              wraplength=380).pack(fill="x", pady=(8, 0))
 
-    bf = tk.Frame(pad, bg=BG)
-    bf.pack(fill="x", pady=(6, 0))
+    bf = tk.Frame(win, bg=BG)
+    bf.pack(fill="x", padx=12, pady=(2, 10))
     save_btn = None
     for txt, cmd in (("保存", do_save), ("测试 AI", do_test_ai),
                      ("测试语音", do_test), ("关闭", win.destroy)):

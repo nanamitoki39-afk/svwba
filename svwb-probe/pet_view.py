@@ -16,19 +16,13 @@ import threading
 import time
 import tkinter as tk
 
-# ⚠️ keyboard 库会装全局低级键盘钩子，部分机器上会导致大多数按键失效
-# （用户 2026-11-07 反馈）。这里禁用全局钩子，只用窗口内 Tk 事件绑定。
-_keyboard = None
+import pet_models
+from queue import Empty
 
 from PIL import Image, ImageTk
 
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-except Exception:
-    try:
-        ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:
-        pass
+import ui_dpi
+ui_dpi.enable()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(HERE, "_l2d", "c_0120.model3.json")
@@ -104,6 +98,8 @@ def save_cfg(cfg):
 class Renderer:
     """隐藏 OpenGL 上下文里渲染模型，产出 PIL RGBA 帧。"""
 
+    sdk_ready = False
+
     def __init__(self, w, h, model_path=None, fps=DEFAULT_FPS):
         self.w = w
         self.h = h
@@ -118,7 +114,7 @@ class Renderer:
         self.frames = 0
         self.pending = None
         self.groups = []
-        self.model = None
+        self.error = None
 
     def start(self):
         self._t = threading.Thread(target=self._loop, daemon=True)
@@ -134,45 +130,32 @@ class Renderer:
         import live2d
 
         try:
-            pygame.init()
+            pygame.display.init()
             pygame.display.set_mode(
                 (self.render_w, self.render_h),
                 pygame.OPENGL | pygame.HIDDEN | pygame.DOUBLEBUF)
-            live2d.init()
+            if not Renderer.sdk_ready:
+                live2d.init()
+                Renderer.sdk_ready = True
             live2d.glInit()
             model = live2d.Model()
             model.LoadModelJson(self.model_path)
             model.Resize(self.render_w, self.render_h)
-            # 注册模型目录下的 motions/*.motion3.json（组名=文件名）
-            mdir = os.path.join(os.path.dirname(self.model_path), "motions")
-            if os.path.isdir(mdir):
-                for fn in sorted(os.listdir(mdir)):
-                    if fn.endswith(".motion3.json"):
-                        group = fn[:-len(".motion3.json")]
-                        try:
-                            model.LoadExtraMotion(
-                                group, os.path.join(mdir, fn))
-                        except Exception:
-                            pass
-            self.model = model
-            # 加载全部原生表情（_l2d/*.exp3.json，约 44 个）
-            try:
-                import glob as _glob
-                _edir = os.path.dirname(self.model_path)
-                for _p in _glob.glob(os.path.join(_edir, "*.exp3.json")):
-                    _name = os.path.basename(_p)[:-len(".exp3.json")]
-                    try:
-                        model.LoadExtraExpression(_name, _p)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            for action in pet_models.catalog(self.model_path).values():
+                if action.extra:
+                    if action.kind == "expression":
+                        model.LoadExtraExpression(action.name, action.extra)
+                    else:
+                        model.LoadExtraMotion(action.name, action.extra)
             try:
                 self.groups = list(model.GetMotionGroups().keys())
             except Exception:
                 self.groups = []
         except Exception as e:
+            self.error = str(e) or type(e).__name__
             print("render init err:", e, flush=True)
+            model = None
+            pygame.display.quit()
             return
 
         w, h = self.render_w, self.render_h
@@ -184,22 +167,24 @@ class Renderer:
                         pending = self.pending
                         self.pending = None
                 if pending:
-                    try:
-                        model.StartMotion(pending, 0, 3)
-                    except Exception:
-                        try:
-                            model.StartMotion(pending + "_0", 0, 3)
-                        except Exception:
-                            pass
+                    group, index = pending
+                    model.StartMotion(group, index, 3)
                 expr = None
                 with self.lock:
                     expr = getattr(self, "pending_expr", None)
                     self.pending_expr = None
-                if expr:
-                    try:
+                try:
+                    if isinstance(expr, tuple):
+                        name, = expr
+                        reset = getattr(model, "ResetExpression", None) or getattr(model, "ResetExpressions", None)
+                        if reset is not None:
+                            reset()
+                        if name:
+                            model.SetExpression(name)
+                    elif expr:
                         model.SetExpression(expr)
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
                 try:
                     model.UpdateExpression()
                 except Exception:
@@ -222,9 +207,9 @@ class Renderer:
             time.sleep(max(0.02, 1.0 / max(1, self.fps)))
         # 线程退出：释放 pygame/GL 上下文，否则下次重建会出现双上下文卡死
         try:
-            import pygame
+            model = None
             pygame.display.quit()
-            pygame.quit()
+
         except Exception:
             pass
 
@@ -250,9 +235,15 @@ class PetView:
         if self.fps not in FPS_CHOICES:
             self.fps = DEFAULT_FPS
         self.locked = bool(self.cfg.get("locked"))
-        self.model_path = self.cfg.get("model") or MODEL
+        self._hotkeys = None
+        self._requested_size = self.size
+        self._swap_job = None
+        self._model_stamp = None
+        self._load_profile()
 
         self.root = tk.Tk()
+        self.root.title("影之诗 · 宠物")
+        ui_dpi.configure_tk(self.root)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=KEY)
@@ -272,17 +263,15 @@ class PetView:
 
         self.obs_canvas = None
         import stream_settings
-        stream_settings.watch(self.root, self._stream_mode)
+        stream_settings.watch(self.root, self._stream_mode, composite_only=True)
         self._build(self.size)
         self.root.bind("<Button-1>", self._press)
         self.root.bind("<B1-Motion>", self._drag_move)
         self.root.bind("<ButtonRelease-1>", self._release)
         self.root.bind("<Button-3>", self._menu_popup)
         self.root.bind("<Key>", self._on_key)
-        self.root.focus_force()
         self._tick()
         self._topmost_loop()
-        self._register_hotkeys()
         self._watch_cmd()
         self._auto_expression()
         # 监听 pet_config.json：AI 设置里改「模型大小」保存后立即生效（用户 2026-10-29 要求）
@@ -353,7 +342,8 @@ class PetView:
             h = min(self.h, sh)
             x = max(0, min(sw - w - 30, sw - w))
             y = max(0, min(sh - h - 90, sh - h))
-            self.root.geometry("+%d+%d" % (x, y))
+            if not hasattr(self, "renderer"):
+                self.root.geometry("+%d+%d" % (x, y))
         except Exception:
             pass
         # 重建前清掉旧 canvas item，避免旧图/气泡残留在新尺寸里
@@ -382,19 +372,23 @@ class PetView:
     def _watch_cmd(self):
         """轮询 logs/_pet_cmd.json：AI/外部请求播放一个动作（跨进程联动）。"""
         try:
-            p = os.path.join(HERE, "logs", "_pet_cmd.json")
+            p = pet_models.PET_COMMAND
             if os.path.exists(p):
                 with open(p, encoding="utf-8") as fh:
                     d = json.load(fh)
                 at = float(d.get("at") or 0)
                 if at > getattr(self, "_cmd_at", 0):
                     self._cmd_at = at
-                    line = (d.get("say") or "").strip()
-                    if line:
-                        self.show(line, 8000)
-                    name = (d.get("action") or "").strip()
-                    if name:
-                        self._play_expression(name)
+                    if time.time() - at <= 15:
+                        line = (d.get("say") or "").strip()
+                        emotion = d.get("emotion") or (pet_models.reply_emotion(line) if line else None)
+                        if emotion:
+                            self._show_reply_emotion(emotion)
+                        if line:
+                            self.show(line, 8000)
+                        name = (d.get("action") or "").strip()
+                        if name:
+                            self._play_expression(name)
         except Exception:
             pass
         try:
@@ -414,7 +408,8 @@ class PetView:
                 cfg = load_cfg()
                 new_size = int(cfg.get("size") or DEFAULT_SIZE)
                 if new_size in SIZES and new_size != self.size:
-                    self._set_size(new_size)
+                    self._requested_size = new_size
+                    self._schedule_rebuild()
                 new_fps = int(cfg.get("fps") or DEFAULT_FPS)
                 if new_fps in FPS_CHOICES and new_fps != self.fps:
                     self.fps = new_fps
@@ -425,12 +420,36 @@ class PetView:
             except Exception:
                 pass
         try:
-            self.root.after(2000, self._watch_config)
-        except Exception:
-            pass
+            try:
+                stamp = pet_models.STORE.stat().st_mtime_ns
+            except FileNotFoundError:
+                stamp = 0
+            if stamp != self._model_stamp:
+                previous = self.model_path
+                self._load_profile()
+                if self.model_path != previous:
+                    self._schedule_rebuild()
+            if self.renderer.error and self._swap_job is None:
+                error, self.renderer.error = self.renderer.error, None
+                self.show("模型加载失败：" + error, 7000)
+                if self.model_path != MODEL:
+                    self._use_profile("builtin", {})
+                    self._schedule_rebuild()
+        finally:
+            self.root.after(750, self._watch_config)
 
     def _tick(self):
         try:
+            hotkeys = self._hotkeys
+            if hotkeys is not None:
+                if hotkeys.ready.is_set() and hotkeys.unavailable:
+                    self.show("这些快捷键已被系统占用：" + "、".join(hotkeys.unavailable), 6000)
+                    hotkeys.unavailable.clear()
+                while True:
+                    try:
+                        self._perform(hotkeys.events.get_nowait())
+                    except Empty:
+                        break
             with self.renderer.lock:
                 im = self.renderer.latest
             if im is not None:
@@ -451,18 +470,32 @@ class PetView:
         if not text:
             return
 
-        def _u():
+        def _u(remaining=text):
             try:
-                txt = text[:220]
                 # 只保留一个气泡：显示文字气泡时收起表情包，避免叠在一起
                 try:
                     self.canvas.itemconfig(self._emote_item, state="hidden")
                 except Exception:
                     pass
-                self.canvas.itemconfig(self._bubble_text, text=txt,
-                                       state="normal")
-                self.canvas.update_idletasks()
-                bb = self.canvas.bbox(self._bubble_text)
+                def resize_text(value):
+                    self.canvas.itemconfig(self._bubble_text, text=value, state="normal")
+                    return self.canvas.bbox(self._bubble_text)
+
+                bb = resize_text(remaining)
+                rest = ""
+                if bb and bb[3] - bb[1] > self.h - 40:
+                    low, high = 1, len(remaining)
+                    while low < high:
+                        middle = (low + high + 1) // 2
+                        bounds = resize_text(remaining[:middle])
+                        if bounds and bounds[3] - bounds[1] > self.h - 40:
+                            high = middle - 1
+                        else:
+                            low = middle
+                    txt, rest = remaining[:low], remaining[low:].lstrip()
+                    bb = resize_text(txt)
+                else:
+                    txt = remaining
                 if bb and (bb[3] - bb[1]) > 4:
                     th = bb[3] - bb[1]
                 else:
@@ -484,15 +517,33 @@ class PetView:
                         self.root.after_cancel(self._hide_after)
                     except Exception:
                         pass
+                    self._hide_after = None
                 if hide_after:
-                    self._hide_after = self.root.after(hide_after,
-                                                       self.hide_bubble)
+                    callback = (lambda: _u(rest)) if rest else self.hide_bubble
+                    self._hide_after = self.root.after(hide_after, callback)
             except Exception:
                 pass
 
         try:
             self.root.after(0, _u)
         except Exception:
+            pass
+
+    def set_thinking(self, active, text):
+        if active:
+            self.show(text, hide_after=0)
+            return
+
+        def clear_if_pending():
+            try:
+                if self.canvas.itemcget(self._bubble_text, "text") == text:
+                    self.hide_bubble()
+            except tk.TclError:
+                pass
+
+        try:
+            self.root.after(0, clear_if_pending)
+        except (RuntimeError, tk.TclError):
             pass
 
     def hide_bubble(self):
@@ -531,7 +582,7 @@ class PetView:
             groups = getattr(self.renderer, "groups", []) or []
             if groups:
                 with self.renderer.lock:
-                    self.renderer.pending = random.choice(groups)
+                    self.renderer.pending = (random.choice(groups), 0)
         except Exception:
             pass
         try:
@@ -638,6 +689,8 @@ class PetView:
             label=("解锁位置" if self.locked else "锁定位置"),
             command=self._toggle_lock)
         m.add_command(label="显示 OBS 采集窗口", command=self._open_obs_window)
+        from pet_model_settings import open_editor
+        m.add_command(label="陪玩模型与快捷键…", command=lambda: open_editor(self.root))
         m.add_command(label="打开控制台", command=self._open_console)
         m.add_separator()
         m.add_command(label="关闭", command=self.close)
@@ -648,80 +701,86 @@ class PetView:
 
     def _toggle_lock(self):
         self.locked = not self.locked
-        self.cfg["locked"] = self.locked
-        save_cfg(self.cfg)
+        cfg = load_cfg()
+        cfg["locked"] = self.locked
+        save_cfg(cfg)
+
+    def _load_profile(self):
+        try:
+            self._model_stamp = pet_models.STORE.stat().st_mtime_ns
+        except FileNotFoundError:
+            self._model_stamp = 0
+        try:
+            library = pet_models.read_library(self.cfg)
+            key = library["active"]
+            self._use_profile(key, library["profiles"][key])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            self._use_profile("builtin", {})
+            if hasattr(self, "canvas"):
+                self.show("模型设置无法读取，已切回鲸鱼娘：" + str(exc), 6500)
+            else:
+                print("模型设置无法读取，已切回鲸鱼娘：", exc, flush=True)
+
+    def _use_profile(self, key, profile):
+        path = MODEL if key == "builtin" else key
+        actions = pet_models.catalog(path)
+        self.model_path, self.actions = path, actions
+        self.bindings = pet_models.bindings_for(key, profile, actions, self.cfg)
+        if self._hotkeys:
+            self._hotkeys.close()
+            self._hotkeys = None
+        if profile.get("background") and self.bindings:
+            from pet_hotkeys import Hotkeys
+            self._hotkeys = Hotkeys(self.bindings)
 
     def _expr_names(self):
-        """_l2d/*.exp3.json 的全部表情名。"""
-        try:
-            import glob
-            return sorted(os.path.basename(p)[:-len(".exp3.json")]
-                          for p in glob.glob(os.path.join(HERE, "_l2d", "*.exp3.json")))
-        except Exception:
-            return []
+        return [a.name for a in self.actions.values() if a.kind == "expression"]
 
-    def _play_expression(self, name):
-        """统一播放入口：原生表情或动作，共用 2.5 秒冷却，避免重叠。"""
+    def set_reply_emotion(self, mood):
         try:
-            if time.time() - getattr(self, "_play_at", 0) < 2.5:
-                return False
-        except Exception:
+            self.root.after(0, lambda: self._show_reply_emotion(mood))
+        except (RuntimeError, tk.TclError):
             pass
+
+    def _show_reply_emotion(self, mood):
+        if self._swap_job is not None:
+            return
+        last = getattr(self, "_last_reply_expression", None)
+        expression = pet_models.emotion_expression(self.actions, mood, last)
+        with self.renderer.lock:
+            self.renderer.pending_expr = (expression,)
+        self._last_reply_expression = expression
         self._play_at = time.time()
-        if name in self._expr_names():
-            try:
-                with self.renderer.lock:
-                    self.renderer.pending_expr = name
-            except Exception:
-                return False
-            return True
-        self._trigger(name)
+
+    def _perform(self, action_id):
+        action = self.actions.get(action_id)
+        if action is None or self._swap_job is not None:
+            return False
+        with self.renderer.lock:
+            if action.kind == "expression":
+                self.renderer.pending_expr = action.name
+            else:
+                self.renderer.pending = (action.name, action.index)
+        self._play_at = time.time()
         return True
 
-    def _trigger(self, name):
-        self._play_expression(name)
-
-    def _register_hotkeys(self):
-        """全局热键（窗口没焦点也能触发）：Alt+键 / Ctrl+键。"""
-        if _keyboard is None:
-            return
-        keys = self.cfg.get("keys") or {}
-        for k, name in keys.items():
-            for mod in ("alt", "ctrl"):
-                try:
-                    _keyboard.add_hotkey(
-                        "%s+%s" % (mod, k),
-                        lambda n=name: self._play_expression(n))
-                except Exception:
-                    pass
-        # 原生表情快捷键（AI 设置里「模型表情快捷键…」写 expression_keys）
-        expr_keys = self.cfg.get("expression_keys") or {}
-        if not expr_keys:
-            _chars = list("1234567890abcdefghijklmnopqrstuvwxyz")
-            _chars += ["f%d" % i for i in range(1, 9)]
-            _names = self._expr_names()
-            expr_keys = dict(zip(_chars[:len(_names)], _names))
-        for k, name in expr_keys.items():
-            try:
-                _keyboard.add_hotkey(
-                    "alt+%s" % k,
-                    lambda n=name: self._play_expression(n))
-            except Exception:
-                pass
+    def _play_expression(self, name):
+        if time.time() - getattr(self, "_play_at", 0) < 2.5:
+            return False
+        for kind in ("expression", "motion"):
+            if self._perform(pet_models.Action(kind, name).id):
+                return True
+        return False
 
     def _on_key(self, ev):
-        """模型动作：Alt+键 或 Ctrl+键 触发（不用单键，避免和游戏冲突）。
-
-        pet_config.json 的 keys：按键 -> 动作组名（如 {"q": "喷水"}）。
-        """
-        # Alt = 0x20000, Ctrl = 0x4（Windows Tk）
-        if not ((ev.state & 0x20000) or (ev.state & 0x4)):
+        alt = bool(ev.state & (0x20000 | 8))
+        ctrl = bool(ev.state & 4)
+        if not (alt or ctrl):
             return
-        keys = self.cfg.get("keys") or {}
-        name = keys.get(str(ev.keysym).lower())
-        if not name:
-            return
-        self._play_expression(name)
+        mod = "Ctrl+Alt" if alt and ctrl else ("Ctrl" if ctrl else "Alt")
+        action = self.bindings.get(mod + "+" + ev.keysym.upper())
+        if action and self._perform(action):
+            return "break"
 
     def _open_console(self):
         """打开控制台：已在跑就把已有窗口提到前台，否则启动新的。"""
@@ -745,68 +804,23 @@ class PetView:
         except Exception:
             pass
 
-    def _import_model(self):
-        """导入其它 Live2D 模型（选 .model3.json），保存后立刻换掉。"""
-        try:
-            from tkinter import filedialog
-            path = filedialog.askopenfilename(
-                parent=self.root,
-                title="选择 Live2D 模型（.model3.json）",
-                filetypes=[("Live2D 模型", "*.model3.json"),
-                           ("所有文件", "*.*")])
-        except Exception:
+    def _schedule_rebuild(self):
+        if self._swap_job is not None:
             return
-        if not path:
-            return
-        try:
-            self.cfg["model"] = path
-            save_cfg(self.cfg)
-            self.model_path = path
-            try:
-                self.renderer.stop()
-            except Exception:
-                pass
-            self.renderer = Renderer(self.w, self.h, path)
-            self.renderer.start()
-            self.show("模型已替换～", 4000)
-        except Exception as e:
-            print("导入模型失败：%s" % e)
-            # pythonw 下 print 看不到，写日志 + 气泡提示
-            try:
-                os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
-                with open(os.path.join(HERE, "logs", "pet-err.txt"), "a",
-                          encoding="utf-8") as fh:
-                    fh.write("%s 导入模型失败：%s\n"
-                             % (time.strftime("%Y-%m-%d %H:%M:%S"), e))
-            except Exception:
-                pass
-            try:
-                self.show("导入失败～换一个模型试试", 4000)
-            except Exception:
-                pass
-
-    def _set_size(self, n):
-        if n == self.size:
-            return
-        # 先停旧渲染线程并等它退出：两个 OpenGL 上下文同时跑会把进程卡死
-        old = self.renderer
-        try:
-            old.stop()
-            t = getattr(old, "_t", None)
-            if t is not None:
-                t.join(timeout=3.0)
-        except Exception:
-            pass
-        # 给旧 GL 上下文一点释放时间，再建新的
-        try:
-            time.sleep(0.3)
-        except Exception:
-            pass
-        self.cfg["size"] = n
-        save_cfg(self.cfg)
-        self._build(n)   # _build 内部会创建并 start 新 renderer（这里不要再 start）
+        self.renderer.stop()
+        def when_stopped():
+            if self.renderer._t.is_alive():
+                self._swap_job = self.root.after(40, when_stopped)
+                return
+            self._swap_job = None
+            self._build(self._requested_size)
+        self._swap_job = self.root.after(0, when_stopped)
 
     def close(self):
+        if self._hotkeys:
+            self._hotkeys.close()
+        if self._swap_job is not None:
+            self.root.after_cancel(self._swap_job)
         try:
             self.renderer.stop()
         except Exception:

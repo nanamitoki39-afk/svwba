@@ -55,6 +55,8 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.CloseHandle.argtypes = (wt.HANDLE,)
+kernel32.GetExitCodeProcess.argtypes = (wt.HANDLE, ctypes.POINTER(wt.DWORD))
+kernel32.GetExitCodeProcess.restype = wt.BOOL
 kernel32.ReadProcessMemory.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
 kernel32.VirtualQueryEx.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
@@ -75,6 +77,12 @@ class MEMORY_BASIC_INFORMATION(ctypes.Structure):
 def open_process(pid):
     h = kernel32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
     return h or None
+
+
+def process_alive(handle):
+    code = wt.DWORD()
+    return bool(handle and kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                and code.value == 259)  # STILL_ACTIVE
 
 
 def read_mem(handle, addr, size):
@@ -145,7 +153,7 @@ def _scan_one_range(handle, base, size, pattern, want):
                 deck = read_i32(handle, addr + OFF_DECK)
                 life = read_i32(handle, addr + OFF_LIFE)
                 if deck is not None and life is not None:
-                    if 0 < deck <= 45 and 0 < life <= 30:
+                    if 0 < deck <= 999 and 0 < life <= 30:
                         out.append({"addr": addr, "deck": deck, "life": life})
                 pos = i + 8
         off += chunk
@@ -278,7 +286,7 @@ def read_board(handle, addr, vtable, hand_ptr, field_ptr, turn, include_hand=Fal
     hand, field, deck, life = struct.unpack_from("<QQii", head, OFF_HAND)
     if (klass != vtable or hand != hand_ptr or field != field_ptr or not field
             or struct.unpack_from("<i", head, OFF_TURN)[0] != turn
-            or not 0 <= deck <= 45 or not 0 <= life <= 30):
+            or not 0 <= deck <= 999 or not 0 <= life <= 30):
         return None
     count = read_i32(handle, field + 0x18)
     if count is None or not 0 <= count <= 10:
@@ -315,7 +323,7 @@ def read_object(handle, addr):
     life = read_i32(handle, addr + OFF_LIFE)
     if deck is None or life is None:
         return None
-    if deck < 0 or deck > 45 or life < 0 or life > 30:
+    if deck < 0 or deck > 999 or life < 0 or life > 30:
         return None
 
     def read_list(ptr_addr, kind):

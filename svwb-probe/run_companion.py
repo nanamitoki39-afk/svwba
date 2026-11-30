@@ -88,7 +88,8 @@ except Exception:
         w.show("AI 文字依赖 requests 缺失，请双击「修复环境.bat」", 12000)
     except Exception:
         pass
-c = companion.Companion(on_text=w.show, on_state=w.show)
+c = companion.Companion(on_text=w.show, on_state=w.show, on_emotion=w.set_reply_emotion,
+                        on_thinking=lambda active: w.set_thinking(active, companion.THINKING_TEXT))
 if _requests_missing:
     c._dep_warned = True
 

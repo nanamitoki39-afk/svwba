@@ -15,7 +15,7 @@
     「战绩面板」的设置   → 只改 panel_ui.py
     各自独立，互不影响
 
-窗口关闭按钮：右上角 ✕（会先停掉子进程再退出）
+窗口关闭按钮：右上角 ×（会先停掉子进程再退出）
 """
 import ctypes
 import ctypes.wintypes
@@ -24,8 +24,10 @@ import os
 import subprocess
 import sys
 import threading
+from queue import Empty, SimpleQueue
 import time
 import tkinter as tk
+from tkinter import ttk
 try:
     import ui_dpi
 except Exception:
@@ -84,40 +86,16 @@ PY = sys.executable
 CHROMA = "#010203"
 BG = "#12161d"
 BG2 = "#171c25"
-BORDER = "#3a3a44"
+BORDER = "#555e6c"
 FG = "#efe9dc"
 GOLD = "#c9a86a"
-GOLD2 = "#8d7a52"
+GOLD2 = "#b6a075"
 DIM = "#9aa7a0"
-RULE = "#2a3038"
+RULE = "#414b59"
 GREEN = "#8fbf8a"
 RED = "#c07b6b"
 ALPHA = 0.92
 
-
-def _dark_title(win):
-    """Windows 10/11：把系统标题栏改成暗色，和窗口背景一致。
-
-    窗口还没映射时 winfo_id() 拿到的不是最终 HWND，所以延迟到显示后再设置。
-    """
-    def _apply():
-        try:
-            import ctypes
-            hwnd = (ctypes.windll.user32.GetParent(win.winfo_id())
-                    or win.winfo_id())
-            v = ctypes.c_int(1)
-            for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
-                try:
-                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                        hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-    try:
-        win.after(150, _apply)
-    except Exception:
-        pass
 
 # ── 设置窗口控件配色 ───────────────────────────────────────────
 # 设置窗里的滑块 / 按钮 / 开关在深色底上太暗会看不清：
@@ -147,7 +125,8 @@ DEFAULT_PANEL = {"show_time": True, "alpha": 0.88, "text_alpha": 1.0, "locked": 
                  "scale": 1.0, "font_size": 9, "hero_display": "both",
                  "force_topmost": True}
 DEFAULT_JUDGE = {"delay": 0.2, "static": True, "sims": 20000}
-DEFAULT_CONSOLE = {"closeAction": "minimize", "consoleAlpha": 1.0,
+CLOSE_OPTIONS = {"ask": "每次询问", "minimize": "最小化到托盘", "exit": "关闭助手"}
+DEFAULT_CONSOLE = {"closePreference": "ask", "consoleAlpha": 1.0,
                    "font_size": 9, "scale": 1.0, "tab": "hj"}
 
 
@@ -297,6 +276,8 @@ class TrayIcon:
         self.ok = False
         self._nid = None
         self._wndproc = None
+        self._pending = SimpleQueue()
+        self._poll_job = None
         self._hicon = None
         try:
             self._create_window()
@@ -306,7 +287,7 @@ class TrayIcon:
             self.ok = False
         if self.ok:
             try:
-                app.root.after(120, self._poll)
+                self._poll_job = app.root.after(120, self._poll)
             except Exception:
                 pass
 
@@ -340,6 +321,16 @@ class TrayIcon:
             ctypes.wintypes.HWND, ctypes.wintypes.HMENU,
             ctypes.wintypes.HINSTANCE, ctypes.c_void_p]
         u.CreateWindowExW.restype = ctypes.wintypes.HWND
+        u.PeekMessageW.argtypes = [ctypes.POINTER(ctypes.wintypes.MSG),
+                                   ctypes.wintypes.HWND, ctypes.wintypes.UINT,
+                                   ctypes.wintypes.UINT, ctypes.wintypes.UINT]
+        u.PeekMessageW.restype = ctypes.wintypes.BOOL
+        u.TranslateMessage.argtypes = [ctypes.POINTER(ctypes.wintypes.MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(ctypes.wintypes.MSG)]
+        u.DispatchMessageW.restype = ctypes.c_ssize_t
+        u.PostMessageW.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT,
+                                   ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM]
+        u.DestroyWindow.argtypes = [ctypes.wintypes.HWND]
         u.DefWindowProcW.restype = ctypes.c_ssize_t
         u.DefWindowProcW.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT,
                                      ctypes.wintypes.WPARAM,
@@ -384,25 +375,19 @@ class TrayIcon:
         self.ok = bool(ret)
         if not ret:
             print("（托盘图标添加失败：Shell_NotifyIconW 返回 0；"
-                  "✕ 将退化为最小化到任务栏）")
+                  "× 将退化为最小化到任务栏）")
         else:
             print("托盘图标已创建（双击显示，右键菜单：显示控制台 / 退出）")
 
     def _on_message(self, hwnd, msg, wparam, lparam):
-        try:
-            if msg == WM_TRAY:
-                ev = int(lparam) & 0xFFFF
-                if ev == WM_LBUTTONDBLCLK:
-                    self.app.restore_from_tray()
-                elif ev == WM_RBUTTONUP:
-                    self._show_menu()
-        except Exception as e:
-            print(f"（托盘消息处理失败：{e}）")
-        try:
-            return ctypes.windll.user32.DefWindowProcW(
-                hwnd, msg, wparam, lparam)
-        except Exception:
+        # Windows can call the window procedure while Tcl is dispatching an
+        # event. Keep Tk calls on the Tk timer, after the native callback returns.
+        if msg == WM_TRAY:
+            ev = int(lparam) & 0xFFFF
+            if ev in (WM_LBUTTONDBLCLK, WM_RBUTTONUP):
+                self._pending.put(ev)
             return 0
+        return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _show_menu(self):
         u = ctypes.windll.user32
@@ -435,22 +420,37 @@ class TrayIcon:
             self.app.quit_from_tray()
 
     def _poll(self):
-        """在 Tk 主循环里轮询托盘消息（PeekMessage 不阻塞）"""
+        self._poll_job = None
+        if not self.ok:
+            return
         try:
             u = ctypes.windll.user32
             msg = ctypes.wintypes.MSG()
             while u.PeekMessageW(ctypes.byref(msg), self.hwnd, 0, 0, PM_REMOVE):
                 u.TranslateMessage(ctypes.byref(msg))
                 u.DispatchMessageW(ctypes.byref(msg))
+            while self.ok:
+                try:
+                    event = self._pending.get_nowait()
+                except Empty:
+                    break
+                if event == WM_LBUTTONDBLCLK:
+                    self.app.restore_from_tray()
+                else:
+                    self._show_menu()
         except Exception as e:
             print(f"（托盘消息轮询失败：{e}）")
-        try:
-            self.app.root.after(150, self._poll)
-        except Exception:
-            pass
+        if self.ok:
+            self._poll_job = self.app.root.after(150, self._poll)
 
     def destroy(self):
         """退出时必须 NIM_DELETE，否则通知区域会留下死图标"""
+        if self._poll_job is not None:
+            try:
+                self.app.root.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+            self._poll_job = None
         try:
             if self.ok and self._nid is not None:
                 ctypes.windll.shell32.Shell_NotifyIconW(
@@ -468,19 +468,29 @@ class TrayIcon:
 
 
 class SettingsDialog:
-    """设置窗 —— 这个是**普通窗口**（有标题栏），因为要方便点选和关闭"""
+    """窗口标题唯一的控制台设置。"""
 
-    def __init__(self, master, title, width=400, height=430):
+    @classmethod
+    def open(cls, master, title, *args, **kwargs):
+        if ui_theme.focus_dialog(master, title) is not None:
+            return None
+        return cls(master, title, *args, **kwargs)
+
+    def __init__(self, master, title, width=400, height=430, scrollable=False):
         self.w = tk.Toplevel(master)
+        self.w.withdraw()
         self.w.title(title)
+        ui_theme.register_dialog(self.w)
+        self.w._art_settings = True
         self.w.configure(bg=BG)
-        _dark_title(self.w)
+        ui_theme.theme_window(self.w)
+        ui_theme.watch_console_theme(self.w)
         try:
             self.w.attributes("-topmost", True)   # 插件页面都在游戏上面
         except Exception:
             pass
         try:
-            self.w.attributes("-alpha", 0.88)
+            self.w.attributes("-alpha", 1.0)
         except Exception:
             pass
         # 位置/尺寸钳制在屏幕内：小屏或高 DPI 下不会把设置窗丢到屏幕外
@@ -489,29 +499,53 @@ class SettingsDialog:
         height = min(int(height), max(220, sh - 80))
         x = min(200, max(0, sw - width - 24))
         y = min(150, max(0, sh - height - 80))
+        self._initial_geometry = width, height, x, y
         self.w.geometry(f"{width}x{height}+{x}+{y}")
         self.w.transient(master)
         self.w.resizable(False, False)
-        # 控制台本身是 topmost，设置窗必须也置顶，否则会藏在控制台后面
-        try:
-            self.w.attributes("-topmost", True)
-            self.w.lift()
-        except Exception:
-            pass
         self.f_t = tkfont.Font(family="Microsoft YaHei UI",
                                size=10, weight="bold")
         self.f_s = tkfont.Font(family="Microsoft YaHei UI", size=9)
-        tk.Label(self.w, text=title, bg=BG, fg=GOLD, font=self.f_t).pack(pady=(10, 4))
-        tk.Frame(self.w, bg=RULE, height=1).pack(fill="x", padx=16)
-        self.body = tk.Frame(self.w, bg=BG)
-        self.body.pack(fill="both", expand=True, padx=16, pady=6)
+        if scrollable:
+            viewport = tk.Frame(self.w, bg=BG)
+            viewport.pack(fill="both", expand=True, padx=16, pady=6)
+            self._settings_canvas = tk.Canvas(viewport, bg=BG, bd=0, highlightthickness=0)
+            self._settings_canvas._art_surface_canvas = True
+            scroll = ttk.Scrollbar(viewport, command=self._settings_canvas.yview)
+            scroll.pack(side="right", fill="y")
+            self._settings_canvas.pack(side="left", fill="both", expand=True)
+            from page_artwork import scroll_background
+            self._settings_scroll = scroll_background(self._settings_canvas, scroll)
+            self.body = tk.Frame(self._settings_canvas, bg=BG)
+            embedded = self._settings_canvas.create_window(0, 0, window=self.body, anchor="nw")
+            self.body.bind("<Configure>", lambda _: self._settings_canvas.configure(
+                scrollregion=self._settings_canvas.bbox(embedded)))
+            self._settings_canvas.bind("<Configure>", lambda event:
+                self._settings_canvas.itemconfigure(embedded, width=event.width))
+            self.w.bind("<MouseWheel>", self._scroll_settings, add="+")
+        else:
+            self.body = tk.Frame(self.w, bg=BG)
+            self.body.pack(fill="both", expand=True, padx=16, pady=6)
         self.vars = {}
+        self.w.after_idle(self._show)
+
+    def _show(self):
+        from page_artwork import show_dialog
+        if self.w.winfo_exists():
+            # Size the withdrawn window before Tk maps and lays out its native children.
+            self._fit()
+            show_dialog(self.w)
+
+    def _scroll_settings(self, event):
+        if event.delta and self._settings_canvas.yview() != (0.0, 1.0):
+            self._settings_scroll("scroll", -int(event.delta / 120) * 3, "units")
 
     def section(self, title):
         # 分组标题用亮金（原 GOLD2 太暗，和深色底几乎分不开）
-        tk.Label(self.body, text=title, bg=BG, fg=GOLD, font=self.f_s,
-                 anchor="w").pack(fill="x", pady=(8, 1))
+        heading = tk.Label(self.body, text=title, bg=BG, fg=GOLD, font=self.f_s, anchor="w")
+        heading.pack(fill="x", pady=(8, 1))
         tk.Frame(self.body, bg=RULE, height=1).pack(fill="x")
+        return heading
 
     def slider(self, label, key, lo, hi, step, init, fmt="{:.2f}", on_change=None):
         row = tk.Frame(self.body, bg=BG)
@@ -532,10 +566,7 @@ class SettingsDialog:
                     on_change(v.get())
                 except Exception:
                     pass
-        # ⚠️ tk.Scale 的 bg = **滑块本体**；troughcolor = 那条细滑槽。
-        # 原配色 bg=BG(#12161d) / troughcolor=BG2(#171c25) 几乎全黑，
-        # 用户反馈"看不出来能拖"。现在滑槽亮一档、滑块改金色系。
-        tk.Scale(row, from_=lo, to=hi, resolution=step, orient="horizontal",
+        ui_theme.SettingsScale(row, from_=lo, to=hi, resolution=step, orient="horizontal",
                  variable=v, showvalue=False, bg=GOLD, fg="#241a0c",
                  troughcolor=TROUGH, activebackground=GOLD_HI,
                  highlightthickness=0, bd=0, sliderrelief="flat",
@@ -581,9 +612,14 @@ class SettingsDialog:
         return v
 
     def buttons(self, on_apply, label="应用并重启"):
-        tk.Frame(self.w, bg=RULE, height=1).pack(fill="x", padx=16, pady=(6, 0))
+        if not hasattr(self, "_settings_canvas"):
+            tk.Frame(self.w, bg=RULE, height=1).pack(fill="x", padx=16, pady=(6, 0))
         bar = tk.Frame(self.w, bg=BG)
-        bar.pack(fill="x", padx=16, pady=8)
+        if hasattr(self, "_settings_canvas"):
+            bar.pack(side="bottom", fill="x", padx=16, pady=8)
+            tk.Frame(self.w, bg=RULE, height=1).pack(side="bottom", fill="x", padx=16)
+        else:
+            bar.pack(fill="x", padx=16, pady=8)
         tk.Button(bar, text=label, command=on_apply, bg=GOLD, fg="#1a1209",
                   activebackground=GOLD_HI, activeforeground="#000000",
                   relief="flat", bd=0, padx=12, pady=5, font=self.f_s,
@@ -592,8 +628,6 @@ class SettingsDialog:
                   activebackground=BTN_HI, activeforeground="#ffffff",
                   relief="flat", bd=0, padx=12, pady=5, font=self.f_s,
                   cursor="hand2").pack(side="right", padx=6)
-        self._fit()
-
     def _fit(self):
         """
         内容比固定尺寸高/宽时自动长高加宽。
@@ -605,12 +639,13 @@ class SettingsDialog:
         try:
             self.w.update_idletasks()
             sw, sh = self.w.winfo_screenwidth(), self.w.winfo_screenheight()
-            w = min(max(self.w.winfo_width(), self.w.winfo_reqwidth()),
+            width, height, px, py = self._initial_geometry
+            w = min(max(width, self.w.winfo_reqwidth()),
                     max(260, sw - 24))
-            h = min(max(self.w.winfo_height(), self.w.winfo_reqheight()),
+            h = min(max(height, self.w.winfo_reqheight()),
                     max(220, sh - 80))
-            x = min(max(0, self.w.winfo_x()), max(0, sw - w - 24))
-            y = min(max(0, self.w.winfo_y()), max(0, sh - h - 80))
+            x = min(px, max(0, sw - w - 24))
+            y = min(py, max(0, sh - h - 80))
             self.w.geometry(f"{w}x{h}+{x}+{y}")
         except Exception:
             pass
@@ -632,27 +667,33 @@ def request_console_show():
         return False
 
 
+import ui_theme
+
+
 class App:
     def __init__(self, root):
         self.root = root
+        root.protocol("WM_DELETE_WINDOW", lambda: None)
+        from page_artwork import observe
+        root._art_console = True
+        observe(root)
         self.procs = {}
         self.labels = {}
         self._last_sweep = time.time()
         self._sweep_lock = threading.Lock()
         self._orphan_cleanup_done = threading.Event()
         self._start_generation = {}
-        self.boot_at = time.time()   # 启动时刻：用于忽略启动阶段的假关闭请求
         self.locked = False
         self._drag = None
         self._alpha = ALPHA
         self._minimizing = False
         self.tray = None
         self.tray_ok = False
-        # 关闭按钮行为：minimize（隐藏到托盘）| exit（退出程序）
         _cs = load_json(CONSOLE_SET, DEFAULT_CONSOLE)
-        self.close_action = str(_cs.get("closeAction") or "minimize")
-        if self.close_action not in ("minimize", "exit"):
-            self.close_action = "minimize"
+        self.console_theme = ui_theme.console_theme_key(_cs.get("theme"))
+        self.console_colors = ui_theme.palette(self.console_theme)
+        action = _cs.get("closePreference")
+        self.close_action = action if isinstance(action, str) and action in CLOSE_OPTIONS else "ask"
         # 控制台不透明度（0.4~1.0，默认 1.0）
         try:
             self.console_alpha = max(0.4, min(1.0, float(_cs.get("consoleAlpha", 1.0))))
@@ -694,9 +735,11 @@ class App:
         root.geometry(f"{WIN_W}x{WIN_H}+{x}+{y}")
 
         # 透明外层 + 深色底板
-        self.frame = tk.Frame(root, bg=BG, highlightthickness=0, bd=0)
+        self.frame = tk.Frame(root, bg=BG, highlightthickness=1,
+                              highlightbackground="#9b855e", highlightcolor="#c9a86a", bd=0)
         self.frame.pack(fill="both", expand=True)
-        self.pad = tk.Frame(self.frame, bg=BG)
+        self.pad = tk.Frame(self.frame, bg=BG, highlightthickness=1,
+                            highlightbackground="#3d3428", highlightcolor="#554834")
         self.pad.pack(fill="both", expand=True, padx=6, pady=4)
 
         self.f_t = tkfont.Font(family="Microsoft YaHei UI",
@@ -706,8 +749,8 @@ class App:
 
         # 标题行：标题 + 锁 + 关闭
         head = tk.Frame(self.pad, bg=BG)
-        head.pack(fill="x", padx=8, pady=(8, 2))
-        self.title = tk.Label(head, text="影  之  幻  境", bg=BG, fg=GOLD,
+        head.pack(fill="x", padx=12, pady=(9, 3))
+        self.title = tk.Label(head, text="影之诗助手", bg=BG, fg=GOLD_HI,
                               font=self.f_t, anchor="w", cursor="fleur")
         self.title.pack(side="left")
         # 自绘最小化按钮：无边框窗口没有系统标题栏，
@@ -718,21 +761,10 @@ class App:
                                  cursor="hand2")
         self.min_btn.pack(side="right")
 
-        # 自绘关闭按钮（无边框窗口没有系统 ✕）
-        tk.Button(head, text="✕", command=self.on_close, bg=BG, fg=RED,
+        # 自绘关闭按钮（无边框窗口没有系统 ×）
+        tk.Button(head, text="×", command=self.on_close, bg=BG, fg=RED,
                   relief="flat", bd=0, padx=6, font=self.f_s,
                   activebackground=BG, cursor="hand2").pack(side="right")
-        # 关闭按钮旁的「托盘」按钮：明确提供"隐藏到托盘"（✕ 的行为可配置）
-        self.tray_btn = tk.Button(head, text="托盘", command=self._hide_or_fallback,
-                                  bg=BG, fg=GOLD2, relief="flat", bd=0, padx=4,
-                                  font=self.f_s, activebackground=BG,
-                                  cursor="hand2")
-        self.tray_btn.pack(side="right")
-        # 标题行整体可拖动
-        for _w in (head, self.title):
-            _w.bind("<Button-1>", self._on_press)
-            _w.bind("<B1-Motion>", self._on_drag)
-            _w.bind("<ButtonRelease-1>", self._on_release)
         self.lock_btn = tk.Button(head, text="🔓", command=self._toggle_lock,
                                   bg=BG, fg=GOLD2, relief="flat", bd=0, padx=4,
                                   font=self.f_s, activebackground=BG,
@@ -740,8 +772,8 @@ class App:
         self.lock_btn.pack(side="right")
 
         vrow = tk.Frame(self.pad, bg=BG)
-        vrow.pack()
-        tk.Label(vrow, text="v1.1.4  控制台", bg=BG, fg=GOLD2,
+        vrow.pack(fill="x", padx=12, pady=(1, 2))
+        tk.Label(vrow, text="v1.1.5.1  控制台", bg=BG, fg=GOLD2,
                  font=self.f_s).pack(side="left")
         tk.Button(vrow, text="⚙ 设置", command=self.open_console_settings,
                   bg=BG, fg=GOLD, relief="flat", bd=0, padx=6,
@@ -752,11 +784,22 @@ class App:
                   bg=BG, fg=GOLD2, relief="flat", bd=0, padx=6,
                   font=self.f_s, activebackground=BG,
                   cursor="hand2").pack(side="left", padx=(6, 0))
-        self.close_lbl = tk.Label(vrow, text="", bg=BG, fg=GOLD2,
-                                  font=self.f_s)
-        self.close_lbl.pack(side="left", padx=(8, 0))
-        self._refresh_close_label()
-        tk.Frame(self.pad, bg=RULE, height=1).pack(fill="x", padx=14, pady=6)
+        update_button = tk.Button(vrow, text="更新",
+                                  command=lambda: self.open_console_settings("通用"),
+                                  bg=BG, fg=GOLD, relief="flat", bd=0, padx=6,
+                                  font=self.f_s, activebackground=BG, cursor="hand2")
+        update_button.pack(side="left", padx=(6, 0))
+        try:
+            from update_panel import UpdatePanel
+        except ImportError:
+            UpdatePanel = None
+        if UpdatePanel is not None:
+            self.update_panel = UpdatePanel(self.root, update_button)
+        else:
+            # 发行包暂不带自动更新：隐藏入口，其余功能不受影响。
+            self.update_panel = None
+            update_button.pack_forget()
+        ui_theme.divider(self.pad).pack(fill="x",padx=14,pady=5)
 
         # ── 模块页签：影之幻境 / 影之诗（2026-10-21）──
         # 用户要求：插件从"幻境专用"扩成"影之诗"通用，控制台分两个模块；
@@ -768,7 +811,8 @@ class App:
             _b = tk.Button(tabrow, text=_label,
                            command=lambda k=_key: self.switch_tab(k),
                            bg=BG, fg=GOLD2, relief="flat", bd=0, padx=10,
-                           pady=3, font=self.f_s, cursor="hand2",
+                           highlightthickness=1,
+                           pady=5, font=self.f_t, cursor="hand2",
                            activebackground=BG2, activeforeground=GOLD)
             _b.pack(side="left", padx=(0, 4))
             self.tabs[_key] = _b
@@ -782,10 +826,8 @@ class App:
         self._group("战绩面板", "panel", self.open_panel_settings)
         self._group("悬浮窗", "leader", self.open_leader_settings)
         self._meta_group()
-
-        tk.Frame(self.page_hj, bg=RULE, height=1).pack(fill="x", padx=14, pady=8)
         row = tk.Frame(self.page_hj, bg=BG)
-        row.pack(fill="x", padx=12)
+        row.pack(fill="x", padx=12, pady=5)
         for text, cmd, color in (("全部启动", self.start_all, GOLD),
                                  ("重启全部", self.restart_all, GOLD2),
                                  ("强制重启", self.restart_hard, RED),
@@ -795,23 +837,21 @@ class App:
                       font=self.f_s, cursor="hand2").pack(side="left", fill="x",
                                                           expand=True, padx=2)
 
-        tk.Frame(self.page_hj, bg=RULE, height=1).pack(fill="x", padx=14, pady=6)
-        tk.Label(self.page_hj, text="面板右上角 🔓/🔒 可单独锁定\n"
-                                    "锁定后点击穿透，不挡游戏操作\n"
-                                    "重启/退出不结束外部判定器\n"
-                                    "截图超过 2 小时自动清理",
-                 bg=BG, fg=GOLD2, font=self.f_s, justify="left").pack(
-            anchor="w", padx=16)
+        ui_theme.divider(self.page_hj).pack(fill="x", padx=14)
 
-        # 拖动：**递归绑定到所有子控件**，这样点哪儿都能拖
+        # Buttons keep their own press/release handling. A drag started on
+        # the panel can finish over any control in this window.
         def _bind_drag(w):
-            w.bind("<Button-1>", self._on_press)
-            w.bind("<B1-Motion>", self._on_drag)
-            w.bind("<ButtonRelease-1>", self._on_release)
+            if not isinstance(w, (tk.Button, tk.Checkbutton, tk.Radiobutton)):
+                w.bind("<Button-1>", self._on_press)
             for c in w.winfo_children():
                 _bind_drag(c)
         _bind_drag(self.frame)
+        root.bind("<B1-Motion>", self._on_drag, add="+")
+        root.bind("<ButtonRelease-1>", self._on_release, add="+")
 
+        ui_theme.polish(self.frame)
+        ui_theme.paint_console(self.root, self.console_colors)
         self._apply_style()
         # 从任务栏恢复时重新应用样式（之前忘了绑定，导致白框）
         root.bind("<Map>", self._on_map)
@@ -820,11 +860,22 @@ class App:
         # 内容可能比基准尺寸高（大字号 / 小屏）：按控件实际请求尺寸兜底，
         # 避免底部按钮/说明被 packer 挤掉。
         self._fit_console_size()
-        # 托盘图标（失败也不影响主流程，✕ 会退化为最小化到任务栏）
+        import splash_gallery
+        art_settings=splash_gallery.settings()
+        saved_background=art_settings.get("console")
+        if isinstance(saved_background,str) and saved_background:
+            from page_artwork import apply_background
+            try:
+                apply_background(root, splash_gallery.path_for(saved_background),
+                                 art_settings.get("console_motion", True),
+                                 splash_gallery.frame_limit(art_settings, "console"))
+            except (OSError,ValueError) as exc:
+                print("控制台背景读取失败：",exc)
+        # 托盘图标（失败也不影响主流程，× 会退化为最小化到任务栏）
         self.tray = TrayIcon(self)
         self.tray_ok = bool(self.tray.ok)
         if not self.tray_ok:
-            print("（托盘不可用：✕ 将退化为最小化到任务栏）")
+            print("（托盘不可用：× 将退化为最小化到任务栏）")
         self._tick()
         # Show a responsive console before CIM enumeration / old image cleanup.
         threading.Thread(target=self._startup_housekeeping, daemon=True,
@@ -833,6 +884,30 @@ class App:
         self.root.after_idle(self._restore_after_startup)
         import subtitle_source
         subtitle_source.watch_live(self.root)
+        import stream_settings
+        stream_settings.watch(self.root, self._stream_output_mode, composite_only=True)
+
+    def _stream_output_mode(self, enabled):
+        output = getattr(self, "_stream_output", None)
+        if not enabled:
+            if output is not None:
+                output.close()
+                self._stream_output = None
+            return
+        if output is not None and output.window.winfo_exists():
+            output.window.deiconify()
+            return
+
+        def pet_pid():
+            process = self.procs.get("companion")
+            return process.pid if process is not None and process.poll() is None else None
+
+        def chat_window():
+            chat = getattr(self, "_companion_chat", None)
+            return chat.window if chat is not None and not chat.closed else None
+
+        from stream_output import StreamOutput
+        self._stream_output = StreamOutput(self.root, pet_pid, chat_window)
 
     def _startup_housekeeping(self):
         try:
@@ -903,17 +978,20 @@ class App:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         nx = max(-(WIN_W - 60), min(sw - 60, nx))
         ny = max(0, min(sh - 60, ny))
+        if self.pos == [nx, ny]:
+            return
         self.pos = [nx, ny]
         self.root.geometry(f"+{nx}+{ny}")
 
     def _on_release(self, _e):
-        if self.locked:
+        if self._drag is None:
             return
         self._drag = None
         self._save_pos()
 
     def _toggle_lock(self, _e=None):
         self.locked = not self.locked
+        self._drag = None
         self._apply_style()
         self.title.config(fg=GOLD2 if self.locked else GOLD)
         self.lock_btn.config(text="🔒" if self.locked else "🔓")
@@ -985,24 +1063,23 @@ class App:
             pass
 
     # ---------------- 托盘 / 关闭 ----------------
-    def _refresh_close_label(self):
-        try:
-            txt = "关闭→托盘" if self.close_action == "minimize" else "关闭→退出"
-            self.close_lbl.config(text=txt)
-        except Exception:
-            pass
-
-    def _hide_or_fallback(self):
-        """标题栏「托盘」按钮：隐藏到托盘；托盘不可用则退化为任务栏最小化"""
-        if self.tray_ok:
-            self.hide_to_tray()
-        else:
-            print("托盘不可用，退化为最小化到任务栏")
-            self._minimize_to_taskbar()
+    def _set_close_preference(self, action):
+        if action not in CLOSE_OPTIONS or action == self.close_action:
+            return
+        settings = load_json(CONSOLE_SET, DEFAULT_CONSOLE)
+        settings["closePreference"] = action
+        save_json(CONSOLE_SET, settings)
+        self.close_action = action
+        window = getattr(self, "_console_settings_window", None)
+        if window is not None and window.winfo_exists():
+            var = getattr(window, "_close_preference", None)
+            if var is not None and var.get() != action:
+                var.set(action)
 
     def hide_to_tray(self):
         """隐藏主窗口，程序与判定器继续运行（托盘双击恢复）"""
         try:
+            self._drag = None
             self.root.withdraw()
             print("控制台已隐藏到托盘（双击托盘图标恢复）")
         except Exception as e:
@@ -1012,7 +1089,6 @@ class App:
         """托盘双击 / 菜单「显示控制台」"""
         try:
             self.root.deiconify()
-            self.root.update_idletasks()
             self.root.overrideredirect(True)
             self.root.geometry(f"+{self.pos[0]}+{self.pos[1]}")
             self.root.attributes("-topmost", _above_game())
@@ -1078,8 +1154,8 @@ class App:
             sc = 1.0
         sc = max(0.7, min(2.0, sc))
         d = getattr(ui_dpi, "SCALE", 1.0)
-        return (int((340 + extra * 14) * sc * d),
-                int((400 + extra * 22) * sc * d))
+        return (int((520 + extra * 14) * sc * d),
+                int((490 + extra * 22) * sc * d))
 
     def _fit_console_size(self):
         """
@@ -1190,8 +1266,11 @@ class App:
         self.tab = key
         try:
             for k, b in self.tabs.items():
-                b.config(fg=GOLD if k == key else GOLD2,
-                         bg=BG2 if k == key else BG)
+                selected = k == key
+                ui_theme.themed_config(b, self.console_colors,
+                         fg="#f5dfae" if selected else "#adb6c4",
+                         bg="#352c21" if selected else BG2,
+                         highlightbackground="#9e7d49" if selected else "#343e4e")
             if key == "hj":
                 self.page_sv.pack_forget()
                 self.page_hj.pack(fill="both", expand=True)
@@ -1210,36 +1289,48 @@ class App:
         """影之诗模块：记牌器（窗口独立，页内只放入口与说明）。"""
         p = self.page_sv
         box = tk.Frame(p, bg=BG2)
-        box.pack(fill="x", padx=12, pady=4)
+        box.pack(fill="x", padx=12, pady=5)
         left = tk.Frame(box, bg=BG2)
-        left.pack(side="left", fill="x", expand=True, padx=8, pady=6)
-        tk.Label(left, text="记牌器", bg=BG2, fg=FG, font=self.f_s,
+        left.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        tk.Label(left, text="记牌器", bg=BG2, fg=FG, font=self.f_t,
                  anchor="w").pack(fill="x")
         self.sv_status = tk.Label(left, text="未在对战中", bg=BG2, fg=DIM,
                                   font=self.f_s, anchor="w")
-        self.sv_status.pack(fill="x")
+        self.sv_status.pack(fill="x", pady=(2, 0))
         right = tk.Frame(box, bg=BG2)
-        right.pack(side="right", padx=8, pady=6)
-        tk.Button(right, text="打开", command=self.open_deck_tracker, bg=BG,
-                  fg=GOLD, relief="flat", bd=0, padx=10, pady=4,
+        right.pack(side="right", padx=10, pady=8)
+        tk.Button(right, text="打开", command=self.open_deck_tracker, bg="#725837",
+                  fg="#fff3d9", relief="flat", bd=0, padx=10, pady=4,
                   font=self.f_s, cursor="hand2").pack(side="right")
         tk.Button(right, text="设置", command=self.open_tracker_settings, bg=BG,
                   fg=GOLD2, relief="flat", bd=0, padx=8, pady=4,
                   font=self.f_s, cursor="hand2").pack(side="right", padx=4)
-        tk.Frame(p, bg=RULE, height=1).pack(fill="x", padx=14, pady=6)
 
+
+        tk.Button(right, text="♫ 音乐", command=self.open_card_music, bg=BG,
+                  fg=GOLD2, relief="flat", bd=0, padx=8, pady=4,
+                  font=self.f_s, cursor="hand2").pack(side="right")
+
+        ui_theme.divider(p).pack(fill="x", padx=14)
         # AI 陪玩（语音助手）：设置和记牌器同页，但独立入口
         box2 = tk.Frame(p, bg=BG2)
-        box2.pack(fill="x", padx=12, pady=4)
+        box2.pack(fill="x", padx=12, pady=5)
+        box2.columnconfigure(0, weight=1)
         left2 = tk.Frame(box2, bg=BG2)
-        left2.pack(side="left", fill="x", expand=True, padx=8, pady=6)
+        left2.grid(row=0, column=0, sticky="ew", padx=10, pady=8)
         tk.Label(left2, text="AI 陪玩（语音助手）", bg=BG2, fg=FG,
                  font=self.f_s, anchor="w").pack(fill="x")
         self.ai_status = tk.Label(left2, text="未启用", bg=BG2, fg=DIM,
-                                  font=self.f_s, anchor="w")
-        self.ai_status.pack(fill="x")
+                                  font=self.f_s, anchor="w", justify="left",
+                                  wraplength=int(180 * getattr(ui_dpi, "SCALE", 1.0)))
+        self.ai_status.pack(fill="x", pady=(2, 0))
+        left2.bind("<Configure>", lambda event: self.ai_status.configure(
+            wraplength=max(1, event.width)))
         right2 = tk.Frame(box2, bg=BG2)
-        right2.pack(side="right", padx=8, pady=6)
+        right2.grid(row=0, column=1, sticky="e", padx=(0, 10), pady=8)
+        tk.Button(right2,text="聊天",command=self.open_companion_chat,bg="#725837",
+                  fg="#fff3d9",relief="flat",bd=0,padx=8,pady=4,font=self.f_s,
+                  cursor="hand2").pack(side="right",padx=(4,0))
         tk.Button(right2, text="AI 设置", command=self.open_ai_settings,
                   bg=BG, fg=GOLD, relief="flat", bd=0, padx=10, pady=4,
                   font=self.f_s, cursor="hand2").pack(side="right")
@@ -1248,39 +1339,77 @@ class App:
                   font=self.f_s, cursor="hand2").pack(side="right",
                                                      padx=(0, 4))
 
-        tk.Frame(p, bg=RULE, height=1).pack(fill="x", padx=14, pady=6)
 
+
+        ui_theme.divider(p).pack(fill="x", padx=14)
         # 卡组（导入卡组码 / 查看已导入 / 切换当前）—— 2026-10-29
         box3 = tk.Frame(p, bg=BG2)
-        box3.pack(fill="x", padx=12, pady=4)
+        box3.pack(fill="x", padx=12, pady=5)
         left3 = tk.Frame(box3, bg=BG2)
-        left3.pack(side="left", fill="x", expand=True, padx=8, pady=6)
-        tk.Label(left3, text="卡组", bg=BG2, fg=FG, font=self.f_s,
+        left3.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        tk.Label(left3, text="卡组", bg=BG2, fg=FG, font=self.f_t,
                  anchor="w").pack(fill="x")
         self.deck_status = tk.Label(left3, text="", bg=BG2, fg=DIM,
                                     font=self.f_s, anchor="w")
-        self.deck_status.pack(fill="x")
+        self.deck_status.pack(fill="x", pady=(2, 0))
         right3 = tk.Frame(box3, bg=BG2)
-        right3.pack(side="right", padx=8, pady=6)
+        right3.pack(side="right", padx=10, pady=8)
         tk.Button(right3, text="导入卡组码", command=self.open_deck_import,
                   bg=BG, fg=GOLD, relief="flat", bd=0, padx=10, pady=4,
                   font=self.f_s, cursor="hand2").pack(side="right")
-        tk.Button(right3, text="查看已导入", command=self.open_deck_list,
+        tk.Button(right3, text="查看卡组", command=self.open_deck_list,
                   bg=BG, fg=GOLD2, relief="flat", bd=0, padx=8, pady=4,
                   font=self.f_s, cursor="hand2").pack(side="right",
                                                       padx=(0, 4))
         self._refresh_deck_status()
+        ui_theme.divider(p).pack(fill="x", padx=14)
+        history = tk.Frame(p, bg=BG2)
+        history.pack(fill="x", padx=12, pady=5)
+        tk.Label(history, text="对战战绩", bg=BG2, fg=FG, font=self.f_t,
+                 anchor="w").pack(side="left", padx=10, pady=8)
+        tk.Button(history, text="查看战绩", command=self.open_battle_history, bg=BG,
+                  fg=GOLD, relief="flat", bd=0, padx=10, pady=4,
+                  font=self.f_s, cursor="hand2").pack(side="right", padx=10, pady=8)
+        ui_theme.divider(p).pack(fill="x", padx=14)
         import subtitle_source
         subtitle_source.build_panel(p, self.f_s, bg=BG2, fg=FG, dim=DIM,
                                     gold=GOLD, green=GREEN)
+        ui_theme.divider(p).pack(fill="x", padx=14)
 
     # ---------------- 卡组（导入卡组码 / 查看 / 切换当前） ----------------
-    def _toplevel(self, title, geometry=None, alpha=0.9):
+    def open_card_music(self):
+        import card_music
+        music = getattr(self, "_card_music", None)
+        if music is None or not music.badge.winfo_exists():
+            self._card_music = card_music.MusicWindow(self)
+        elif music.settings is not None and music.settings.winfo_exists():
+            music.settings.lift()
+        else:
+            music.badge.lift()
+        self._watch_deck_reader()
+
+    def _refresh_music_theme(self):
+        music = getattr(self, "_card_music", None)
+        if music is not None and music.badge.winfo_exists():
+            music.refresh_theme()
+
+    def open_battle_history(self):
+        import battle_history_window
+        window = self._toplevel("影之诗 · 对战战绩")
+        if window is None:
+            return
+        battle_history_window.populate(window, BG, FG, DIM, GOLD, BG2, self.f_s)
+        ui_theme.paint_console(window, self.console_colors)
+
+    def _toplevel(self, title, geometry=None, alpha=0.9, prepare=None):
         """统一弹出的功能窗口：半透明（用户 2026-10-29：所有功能窗口都要透明）。"""
+        if ui_theme.focus_dialog(self.root, title) is not None:
+            return None
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.title(title)
+        ui_theme.register_dialog(win)
         win.configure(bg=BG)
-        _dark_title(win)
         try:
             win.attributes("-topmost", True)   # 插件页面都在游戏上面
         except Exception:
@@ -1292,99 +1421,62 @@ class App:
         if geometry:
             win.geometry(geometry)
         win.transient(self.root)
+        ui_theme.theme_window(win)
+        ui_theme.watch_console_theme(win)
+        from page_artwork import show_dialog
+        when_mapped = (lambda: prepare(win)) if prepare is not None else None
+        win.after_idle(lambda: show_dialog(win, prepare=when_mapped))
         return win
+
+    def open_companion_chat(self):
+        from companion_chat import ChatWindow
+        current=getattr(self,"_companion_chat",None)
+        if current is not None and not current.closed and current.window.winfo_exists():
+            current.window.deiconify();current.window.lift();current.input.focus_set()
+            return current
+        self._companion_chat=ChatWindow(self.root)
+        return self._companion_chat
 
     def _decks_path(self):
         return os.path.join(HERE, "gamedata", "user_decks.json")
 
     def _refresh_deck_status(self):
+        import constructed_decks
         try:
-            with open(self._decks_path(), encoding="utf-8") as fh:
-                d = json.load(fh)
-            decks = d.get("decks") or []
-            active = d.get("active") or ""
-        except Exception:
-            decks, active = [], ""
-        if not decks:
-            txt = "还没有导入卡组（点「导入卡组码」）"
-        else:
-            # 只显示当前卡组（用户 2026-10-30：不要列全部已导入卡组）
-            cur = active or (decks[0].get("name") or "?")
-            txt = "当前卡组：%s" % cur
-        try:
-            self.deck_status.config(text=txt)
-        except Exception:
+            data = constructed_decks.load(self._decks_path())
+            decks = data['decks']
+            active = next((deck for deck in decks if constructed_decks.key(deck) == data['active_id']), None)
+            text = "未选择卡组" if decks else "还没有卡组"
+            if active is not None:
+                version = constructed_decks.same_name_details(decks, {}).get(constructed_decks.key(active))
+                text = f"当前卡组 · {active['name']}"
+                if version:
+                    text += f" · {version[0]}"
+            self.deck_status.config(text=text)
+        except (OSError, ValueError, AttributeError, tk.TclError):
             pass
 
     def _save_active_deck(self, name):
-        p = self._decks_path()
-        try:
-            with open(p, encoding="utf-8") as fh:
-                d = json.load(fh)
-        except Exception:
-            return
-        d["active"] = name
-        d["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
+        import constructed_decks
+        constructed_decks.change(name, 'select', path=self._decks_path())
         self._refresh_deck_status()
 
     def _delete_deck(self, name):
-        """删除一套卡组；删的是当前卡组时，active 切到剩下的第一套。"""
-        p = self._decks_path()
-        try:
-            with open(p, encoding="utf-8") as fh:
-                d = json.load(fh)
-        except Exception:
-            return
-        decks = [x for x in (d.get("decks") or [])
-                 if (x.get("name") or "") != name]
-        d["decks"] = decks
-        if (d.get("active") or "") == name:
-            d["active"] = (decks[0].get("name") or "") if decks else ""
-        d["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
+        import constructed_decks
+        constructed_decks.change(name, 'delete', path=self._decks_path())
         self._refresh_deck_status()
 
     def _rename_deck(self, old, new):
-        """重命名卡组；如果改的是当前卡组，active 跟着改。"""
-        p = self._decks_path()
-        try:
-            with open(p, encoding="utf-8") as fh:
-                d = json.load(fh)
-        except Exception:
-            return
-        decks = d.get("decks") or []
-        hit = False
-        for x in decks:
-            if (x.get("name") or "") == old:
-                x.setdefault("stats_id", "name:" + old)
-                x["name"] = new
-                hit = True
-        if not hit:
-            return
-        if (d.get("active") or "") == old:
-            d["active"] = new
-        d["decks"] = decks
-        d["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
+        import constructed_decks
+        constructed_decks.change(old, 'rename', new, path=self._decks_path())
         self._refresh_deck_status()
 
     def open_deck_import(self):
         """导入卡组码：贴码 → 解析预览 → 保存到 user_decks.json。"""
         import deckcode
         win = self._toplevel("导入卡组码", "560x720")
+        if win is None:
+            return
         tk.Label(win, text="把游戏里生成的卡组码粘贴到下面（整段 #…# 也行）：",
                  bg=BG, fg=FG, font=self.f_s, anchor="w",
                  wraplength=520).pack(fill="x", padx=12, pady=(10, 4))
@@ -1439,26 +1531,9 @@ class App:
             for cid, n in state["entries"]:
                 cards.extend([cid] * n)
             try:
-                p = self._decks_path()
-                try:
-                    with open(p, encoding="utf-8") as fh:
-                        d = json.load(fh)
-                except Exception:
-                    d = {"decks": []}
-                decks = [x for x in (d.get("decks") or [])
-                         if x.get("name") != name]
-                import uuid
-                previous = next((x for x in d.get("decks", []) if x.get("name") == name), None)
-                stats_id = ((previous.get("stats_id") or "name:" + name) if previous
-                            else uuid.uuid4().hex)
-                decks.insert(0, {"name": name, "cards": cards, "stats_id": stats_id})
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                tmp = p + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump({"decks": decks, "active": d.get("active") or "",
-                               "at": time.strftime("%Y-%m-%d %H:%M:%S")},
-                              fh, ensure_ascii=False, indent=1)
-                os.replace(tmp, p)
+                import constructed_decks
+                mode, craft = deckcode.header_ids(txt.get("1.0", "end"))
+                constructed_decks.save(name, cards, craft=craft, format_id=mode, path=self._decks_path())
             except Exception as e:
                 out.config(state="normal")
                 out.insert("end", "\n保存失败：%s\n" % e)
@@ -1489,65 +1564,216 @@ class App:
         win.after(50, lambda: txt.focus_set())
 
     def open_deck_list(self):
-        """查看已导入卡组，并可切换「当前使用的卡组」。"""
+        """筛选、排序和管理卡组。"""
+        existing = getattr(self, "_deck_list_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        import constructed_decks
+        import deckcode
         import deck_reader
-        try:
-            with open(self._decks_path(), encoding="utf-8") as fh:
-                d = json.load(fh)
-            decks = d.get("decks") or []
-            active = d.get("active") or ""
-        except Exception:
-            decks, active = [], ""
         try:
             meta = deck_reader.load_meta()
         except Exception:
             meta = {}
 
-        win = self._toplevel("已导入的卡组", "760x680")
-        canvas = tk.Canvas(win, bg=BG, highlightthickness=0)
-        scroll = tk.Scrollbar(win, command=canvas.yview)
+        width = min(1100, self.root.winfo_screenwidth() - 40)
+        height = min(820, self.root.winfo_screenheight() - 100)
+        win = self._toplevel("查看卡组", f"{width}x{height}")
+        if win is None:
+            return
+        win.minsize(min(700, width), min(460, height))
+        self._deck_list_window = win
+        win._art_settings = True
+        filters = tk.Frame(win, bg=BG2)
+        filters.pack(side="top", fill="x", padx=12, pady=(10, 0))
+        query, craft, mode = (tk.StringVar(win, value=value) for value in ("", "全部职业", "全部范围"))
+        craft_options = {"全部职业": None, **{name: code for code, name in deckcode.CLASSES.items()}}
+        mode_options = {"全部范围": None, **{name: code for code, name in deckcode.MODES.items()}, "未标注": 0}
+        tk.Label(filters, text="搜索卡组名", bg=BG2, fg=FG, font=self.f_s).pack(side="left", padx=(6, 4))
+        tk.Entry(filters, textvariable=query, bg=BG, fg=FG, insertbackground=FG,
+                 relief="flat", font=self.f_s).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Combobox(filters, textvariable=craft, values=tuple(craft_options),
+                     state="readonly", width=10).pack(side="left", padx=(0, 6))
+        ttk.Combobox(filters, textvariable=mode, values=tuple(mode_options),
+                     state="readonly", width=10).pack(side="left", padx=(0, 6))
+        bulk = tk.Frame(win, bg=BG2)
+        bulk.pack(side="top", fill="x", padx=12, pady=(4, 0))
+        status = tk.Label(bulk, text="", bg=BG2, fg=DIM, font=self.f_s, anchor="w")
+        status.pack(side="left", fill="x", expand=True, padx=6)
+        footer = tk.Frame(win, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
+        viewport = tk.Frame(win, bg=BG)
+        viewport.pack(fill="both", expand=True, padx=(8, 0), pady=8)
+        canvas = tk.Canvas(viewport, bg=BG, highlightthickness=0)
+        scroll = ttk.Scrollbar(viewport, command=canvas.yview)
         inner = tk.Frame(canvas, bg=BG)
-        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas._art_surface_canvas = True
+        win._art_deck_viewport = canvas
+        content = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
         inner.bind("<Configure>", lambda e: canvas.configure(
-            scrollregion=canvas.bbox("all")))
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True, padx=(8, 0),
-                    pady=8)
+            scrollregion=canvas.bbox(content)))
+        def scroll_changed(first, last):
+            scroll.set(first, last)
+            preview = getattr(self.root, "_art_preview", None)
+            if preview is not None:
+                preview.schedule(win)
+        canvas.configure(yscrollcommand=scroll_changed)
+        canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(
             int(-e.delta / 120), "units"))
 
-        def _pick(name):
-            self._save_active_deck(name)
-            win.destroy()
-            self.open_deck_list()
+        selected = set()
+        choices = {}
+        rows = {}
+        labels = {}
+        drag = {}
+        marker = tk.Frame(canvas, bg=GOLD, height=3)
 
-        def _rename(name):
+        def update_selection():
+            hidden = len(selected - choices.keys())
+            message = f"已选 {len(selected)} 套"
+            if hidden:
+                message += f" · 筛选隐藏 {hidden} 套"
+            status.config(text=message)
+            delete_button.config(state="normal" if selected else "disabled")
+            clear_button.config(state="normal" if selected else "disabled")
+            select_button.config(state="normal" if choices else "disabled")
+
+        def select_visible():
+            selected.update(choices)
+            for variable in choices.values():
+                variable.set(True)
+            update_selection()
+
+        def clear_selection():
+            selected.clear()
+            for variable in choices.values():
+                variable.set(False)
+            update_selection()
+
+        def toggle_selection(key):
+            if choices[key].get():
+                selected.add(key)
+            else:
+                selected.discard(key)
+            update_selection()
+
+        def apply_library(action):
+            try:
+                action()
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("卡组操作失败", str(exc), parent=win)
+                return
+            self._refresh_deck_status()
+            render_decks()
+
+        def delete_selection():
+            ids = tuple(key for key in labels if key in selected)
+            if not ids:
+                return
+            items = [labels[key] for key in ids[:6]]
+            items = [item if len(item) <= 62 else item[:47] + '…' + item[-14:] for item in items]
+            if len(ids) > len(items):
+                items.append(f"另有 {len(ids) - len(items)} 套")
+            prompt = f"删除已选的 {len(ids)} 套卡组？\n\n" + '\n'.join(items)
+            if messagebox.askyesno("批量删除卡组", prompt, default="no", parent=win):
+                apply_library(lambda: constructed_decks.delete_many(ids, path=self._decks_path()))
+
+        def drop_target(y_root):
+            if not rows:
+                return None, False
+            for key, row in rows.items():
+                top = row.winfo_rooty()
+                height = row.winfo_height()
+                if y_root < top + height:
+                    return key, y_root >= top + height / 2
+            return next(reversed(rows)), True
+
+        def inside_list(x_root, y_root):
+            x, y = canvas.winfo_rootx(), canvas.winfo_rooty()
+            return (x <= x_root < x + canvas.winfo_width() and
+                    y <= y_root < y + canvas.winfo_height())
+
+        def paint_drop():
+            x, y = drag['position']
+            if not inside_list(x, y):
+                marker.place_forget()
+                return
+            key, after = drop_target(y)
+            if key is None or key == drag['key']:
+                marker.place_forget()
+                return
+            row = rows[key]
+            offset = row.winfo_rooty() - canvas.winfo_rooty() + (row.winfo_height() if after else 0)
+            marker.place(x=8, y=offset, relwidth=1, width=-16)
+            marker.lift()
+
+        def drag_scroll():
+            drag.pop('timer', None)
+            if not drag.get('moving'):
+                return
+            x, y = drag['position']
+            if inside_list(x, y):
+                local_y = y - canvas.winfo_rooty()
+                if local_y < 28 or local_y >= canvas.winfo_height() - 28:
+                    canvas.yview_scroll(-1 if local_y < 28 else 1, 'units')
+                paint_drop()
+            drag['timer'] = win.after(65, drag_scroll)
+
+        def cancel_drag():
+            timer = drag.get('timer')
+            if timer is not None:
+                win.after_cancel(timer)
+            drag.clear()
+            marker.place_forget()
+
+        def start_drag(event, key):
+            cancel_drag()
+            drag.update(key=key, start=event.y_root, position=(event.x_root, event.y_root))
+
+        def drag_motion(event):
+            if not drag:
+                return
+            drag['position'] = event.x_root, event.y_root
+            if not drag.get('moving') and abs(event.y_root - drag['start']) >= 5:
+                drag['moving'] = True
+                drag_scroll()
+            if drag.get('moving'):
+                paint_drop()
+
+        def finish_drag(event):
+            key = drag.get('key')
+            should_move = drag.get('moving') and inside_list(event.x_root, event.y_root)
+            target, after = drop_target(event.y_root) if should_move else (None, False)
+            cancel_drag()
+            if target and target != key:
+                apply_library(lambda: constructed_decks.move(key, target, after=after, path=self._decks_path()))
+
+        win.bind('<Escape>', lambda _event: cancel_drag())
+
+        def _pick(key):
+            apply_library(lambda: self._save_active_deck(key))
+
+        def _rename(key, name):
             from tkinter import simpledialog
-            new = simpledialog.askstring("重命名卡组", "新的卡组名：",
+            new = simpledialog.askstring("重命名卡组", "新的卡组名",
                                          initialvalue=name, parent=win)
-            if not new:
-                return
-            new = new.strip()
-            if not new or new == name:
-                return
-            self._rename_deck(name, new)
-            win.destroy()
-            self.open_deck_list()
+            if new and new.strip() and new.strip() != name:
+                apply_library(lambda: self._rename_deck(key, new))
 
-        def _delete(name):
+        def _delete(key, name):
             from tkinter import messagebox
-            if not messagebox.askyesno("删除卡组",
-                                       "确定删除「%s」？" % name,
-                                       parent=win):
-                return
-            self._delete_deck(name)
-            win.destroy()
-            self.open_deck_list()
+            if messagebox.askyesno("删除卡组", f"确定删除「{name}」？", parent=win):
+                apply_library(lambda: self._delete_deck(key))
 
         def _show_code(name, text, copied=False):
             """卡组码窗口：进来就已经复制好了。"""
             w = self._toplevel("卡组码 · %s" % name, "620x400")
+            if w is None:
+                return
             tip = ("✅ 已复制到剪贴板，直接在游戏里【卡牌】→【新牌组】→"
                    "【使用牌组码】粘贴" if copied else
                    "复制下面的整段，在游戏里【卡牌】→【新牌组】→"
@@ -1581,38 +1807,6 @@ class App:
                       relief="flat", bd=0, padx=14, pady=5,
                       font=self.f_s, cursor="hand2").pack(
                 side="right", padx=6)
-
-        def _build_code(name, cards):
-            """生成卡组码文本（导出和复制共用）。"""
-            import deckcode
-            try:
-                meta = deck_reader.load_meta()
-            except Exception:
-                meta = {}
-            from collections import Counter as _Counter
-            cls = None
-            for _code, _cname in deckcode.CLASSES.items():
-                if _cname in name:
-                    cls = _code
-                    break
-            if cls is None:
-                cls_cnt = _Counter()
-                for cid in cards:
-                    info = meta.get(str(cid)) or {}
-                    k = info.get("class")
-                    if isinstance(k, int) and 1 <= k <= 7:
-                        cls_cnt[k] += 1
-                cls = cls_cnt.most_common(1)[0][0] if cls_cnt else 3
-            mode = 1
-            entries = [(cid, n) for cid, n in _Counter(cards).items()]
-            line = deckcode.encode(entries, "%d.%d" % (mode, cls))
-            return chr(10).join([
-                "#%s#" % name,
-                "#%s#" % deckcode.MODES.get(mode, "指定系列"),
-                "#%s#" % deckcode.CLASSES.get(cls, "巫师"),
-                line,
-                "#在游戏中点击【卡牌】-【新牌组】-【使用牌组码】进行粘贴 #",
-            ])
 
         def _copy_text(text):
             """复制到剪贴板。先用 Tk，失败再直接用 Win32（不依赖窗口焦点）。"""
@@ -1648,33 +1842,32 @@ class App:
                 ctypes.memmove(p, data, len(data))
                 k.GlobalUnlock(h)
                 if not u.OpenClipboard(None):
+                    k.GlobalFree(h)
                     return False
                 try:
                     u.EmptyClipboard()
-                    return bool(u.SetClipboardData(13, h))
+                    if u.SetClipboardData(13, h):
+                        return True
                 finally:
                     u.CloseClipboard()
+                k.GlobalFree(h)
+                return False
             except Exception:
                 return False
 
-        def _export(name, cards):
+        def _export(item):
             """导出卡组码：直接复制到剪贴板，并打开窗口方便核对。"""
             from tkinter import messagebox
             try:
-                text = _build_code(name, cards)
+                text = constructed_decks.export(item, meta)
             except Exception as e:
                 messagebox.showerror("导出失败", str(e), parent=win)
                 return
             copied = _copy_text(text)
+            name = labels.get(constructed_decks.key(item), item["name"])
             _show_code(name, text, copied)
 
         from collections import Counter
-        if not decks:
-            tk.Label(inner,
-                     text="还没有导入卡组。" + chr(10) * 2 +
-                          "点「导入卡组码」粘贴游戏里生成的卡组码即可。",
-                     bg=BG, fg=DIM, font=self.f_s, justify="left",
-                     anchor="w").pack(fill="x", padx=8, pady=10)
         import battle_stats
         from tkinter import messagebox
         stat_labels = {}
@@ -1693,76 +1886,182 @@ class App:
                 battle_stats.reset_deck(key)
                 refresh_stats()
 
-        for x in decks:
-            name = x.get("name") or "?"
-            cards = x.get("cards") or []
-            row = tk.Frame(inner, bg=BG2)
-            row.pack(fill="x", padx=8, pady=4)
-            top = tk.Frame(row, bg=BG2)
-            top.pack(fill="x", padx=8, pady=(6, 2))
-            tk.Label(top, text="【%s】%d 张" % (name, len(cards)),
-                     bg=BG2, fg=FG, font=self.f_s, anchor="w").pack(
-                side="left")
-            tk.Button(top, text="重命名", command=lambda n=name: _rename(n),
-                      bg=BG, fg=GOLD2, relief="flat", bd=0, padx=8,
-                      pady=3, font=self.f_s, cursor="hand2").pack(
-                side="right", padx=(0, 4))
-            tk.Button(top, text="导出码",
-                      command=lambda n=name, c=list(cards): _export(n, c),
-                      bg=BG, fg=GOLD, relief="flat", bd=0, padx=8,
-                      pady=3, font=self.f_s, cursor="hand2").pack(
-                side="right", padx=(0, 4))
-            tk.Button(top, text="删除", command=lambda n=name: _delete(n),
-                      bg=BG, fg=RED, relief="flat", bd=0, padx=8,
-                      pady=3, font=self.f_s, cursor="hand2").pack(
-                side="right", padx=(0, 4))
-            if name == active:
-                tk.Label(top, text="当前使用", bg=BG2, fg=GREEN,
-                         font=self.f_s).pack(side="right")
+        def library_stamp():
+            try:
+                return os.stat(self._decks_path()).st_mtime_ns
+            except OSError:
+                return None
+
+        def restore_position(position):
+            win._deck_scroll_job = None
+            canvas.yview_moveto(position)
+
+        def render_decks(*filter_change):
+            stamp = library_stamp()
+            try:
+                data = constructed_decks.load(self._decks_path())
+            except (OSError, ValueError) as exc:
+                status.config(text=f"读取卡组失败 · {exc}")
+                return
+            win._deck_stamp = stamp
+            cancel_drag()
+            position = 0 if filter_change else canvas.yview()[0]
+            active = data['active_id']
+            decks = constructed_decks.filter_decks(data['decks'], meta, query.get(),
+                                                   craft_options.get(craft.get()), mode_options.get(mode.get()))
+            versions = constructed_decks.same_name_details(data['decks'], meta)
+            labels.clear()
+            for item in data['decks']:
+                key = constructed_decks.key(item)
+                version = versions.get(key)
+                labels[key] = f"{item['name']} · {version[0]}" if version else item['name']
+            selected.intersection_update(labels)
+            choices.clear()
+            rows.clear()
+            for widget in inner.winfo_children():
+                widget.destroy()
+            stat_labels.clear()
+            if not decks:
+                message = "没有符合筛选条件的卡组" if data['decks'] else "还没有卡组"
+                tk.Label(inner, text=message, bg=BG, fg=DIM, font=self.f_s).pack(anchor="w", padx=8, pady=10)
+            for item in decks:
+                name, cards = item['name'], item['cards']
+                key = constructed_decks.key(item)
+                pinned = bool(item.get('pinned'))
+                craft_name = deckcode.CLASSES.get(constructed_decks.craft_for(item, meta), '职业未标注')
+                mode_name = deckcode.MODES.get(item.get('format'), '范围未标注')
+                row = tk.Frame(inner, bg=BG2)
+                rows[key] = row
+                row.pack(fill="x", padx=8, pady=4)
+                heading = tk.Frame(row, bg=BG2)
+                heading.pack(fill="x", padx=8, pady=(6, 2))
+                handle = tk.Label(heading, text="⠿ 拖动", bg=BG, fg=GOLD2, font=self.f_s,
+                                  cursor="fleur", padx=6, pady=3)
+                handle.pack(side="left", anchor="n")
+                handle.bind('<ButtonPress-1>', lambda event, k=key: start_drag(event, k))
+                handle.bind('<B1-Motion>', drag_motion)
+                handle.bind('<ButtonRelease-1>', finish_drag)
+                choice = tk.BooleanVar(win, value=key in selected)
+                choices[key] = choice
+                tk.Checkbutton(heading, variable=choice, command=lambda k=key: toggle_selection(k),
+                               bg=BG2, fg=FG, selectcolor=BG, activebackground=BG2).pack(side="left", anchor="n")
+                info = tk.Frame(heading, bg=BG2)
+                info.pack(side="left", fill="x", expand=True)
+                title = tk.Label(info, text=labels[key], bg=BG2, fg=FG, font=self.f_s,
+                                 anchor="w", justify="left", wraplength=450)
+                title.pack(fill="x")
+                meta_text = f"{craft_name} · {mode_name} · {len(cards)} 张"
+                if pinned:
+                    meta_text += " · 已置顶"
+                tk.Label(info, text=meta_text, bg=BG2, fg=DIM, font=self.f_s, anchor="w").pack(fill="x")
+                version = versions.get(key)
+                variation = tk.Label(info, bg=BG2, fg=GOLD2, font=self.f_s, anchor="w", justify="left",
+                                     wraplength=450)
+                if version and version[1]:
+                    variation.config(text=f"差异牌 · {version[1]}")
+                    variation.pack(fill="x")
+
+                def wrap_titles(event, title_label=title, variation_label=variation):
+                    wrap = max(80, event.width - 4)
+                    title_label.config(wraplength=wrap)
+                    variation_label.config(wraplength=wrap)
+                info.bind('<Configure>', wrap_titles)
+
+                def pin(k=key, currently_pinned=pinned):
+                    action = 'unpin' if currently_pinned else 'pin'
+                    apply_library(lambda: constructed_decks.change(k, action, path=self._decks_path()))
+
+                actions = tk.Frame(row, bg=BG2)
+                actions.pack(fill="x", padx=8, pady=(2, 4))
+                buttons = (("当前使用" if key == active else "设为当前", lambda k=key: _pick(k), GREEN),
+                           ("取消置顶" if pinned else "置顶", pin, GOLD),
+                           ("重命名", lambda k=key, n=name: _rename(k, n), GOLD2),
+                           ("导出码", lambda deck=item: _export(deck), GOLD),
+                           ("清零战绩", lambda k=key, n=labels[key]: reset_stats(k, n), DIM),
+                           ("删除", lambda k=key, n=labels[key]: _delete(k, n), RED))
+                for index, (label, action, color) in enumerate(buttons):
+                    if label == "当前使用":
+                        button = tk.Label(actions, text=label, bg=BG2, fg=color, font=self.f_s)
+                    else:
+                        button = tk.Button(actions, text=label, command=action, bg=BG, fg=color,
+                                           relief="flat", bd=0, padx=8, pady=3, font=self.f_s, cursor="hand2")
+                    button.grid(row=index // 3, column=index % 3, sticky="ew", padx=(0, 5), pady=2)
+                    actions.grid_columnconfigure(index % 3, weight=1, uniform='deck-action')
+                stats = tk.Label(row, bg=BG2, fg=GOLD, font=self.f_s, anchor="w")
+                stats.pack(fill="x", padx=8, pady=(0, 4))
+                stat_labels[key] = stats
+                detail = "  ".join(
+                    "%s×%d" % ((meta.get(str(cid)) or {}).get("name") or ("#%d" % cid), qty)
+                    for cid, qty in Counter(cards).items())
+                summary = tk.Label(row, text=detail, bg=BG2, fg=DIM, font=self.f_s,
+                                   wraplength=max(80, canvas.winfo_width() - 36), justify="left", anchor="w")
+                summary.pack(fill="x", padx=8, pady=(0, 6))
+                row.bind('<Configure>', lambda event, w=summary: w.config(wraplength=max(80, event.width - 16)))
+            refresh_stats()
+            update_selection()
+            ui_theme.paint_console(inner, getattr(self, 'console_colors', {}))
+            if getattr(win, '_deck_scroll_job', None) is not None:
+                win.after_cancel(win._deck_scroll_job)
+            win._deck_scroll_job = win.after_idle(restore_position, position)
+
+        def refresh_library():
+            if not drag and library_stamp() != getattr(win, '_deck_stamp', None):
+                render_decks()
+                self._refresh_deck_status()
             else:
-                tk.Button(top, text="设为当前", command=lambda n=name: _pick(n),
-                          bg=BG, fg=GOLD, relief="flat", bd=0, padx=10,
-                          pady=3, font=self.f_s, cursor="hand2").pack(
-                    side="right")
-            stats_row = tk.Frame(row, bg=BG2)
-            stats_row.pack(fill="x", padx=8, pady=(0, 4))
-            key = battle_stats.deck_key(x)
-            label = tk.Label(stats_row, bg=BG2, fg=GOLD, font=self.f_s, anchor="w")
-            label.pack(side="left")
-            stat_labels[key] = label
-            tk.Button(stats_row, text="清零战绩", command=lambda k=key, n=name: reset_stats(k, n),
-                      bg=BG, fg=DIM, relief="flat", font=self.f_s).pack(side="right")
-            detail = "  ".join(
-                "%s×%d" % ((meta.get(str(cid)) or {}).get("name")
-                           or ("#%d" % cid), n)
-                for cid, n in Counter(cards).items())
-            tk.Label(row, text=detail, bg=BG2, fg=DIM, font=self.f_s,
-                     wraplength=500, justify="left", anchor="w").pack(
-                fill="x", padx=8, pady=(0, 6))
-        refresh_stats()
-        bar = tk.Frame(win, bg=BG)
-        bar.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
-        tk.Button(bar, text="刷新战绩", command=refresh_stats, bg=BG2, fg=FG,
+                refresh_stats()
+            win._deck_refresh_job = win.after(1500, refresh_library)
+
+        def clean_up(event):
+            if event.widget is win:
+                timer = drag.get('timer')
+                if timer is not None:
+                    win.after_cancel(timer)
+                for timer_name in ('_deck_refresh_job', '_deck_scroll_job'):
+                    scheduled = getattr(win, timer_name, None)
+                    if scheduled is not None:
+                        win.after_cancel(scheduled)
+
+        def bulk_button(text, command, color=FG):
+            button = tk.Button(bulk, text=text, command=command, bg=BG, fg=color,
+                               relief="flat", bd=0, padx=8, pady=3, font=self.f_s, state="disabled")
+            button.pack(side="left", padx=(0, 6), pady=3)
+            return button
+
+        select_button = bulk_button("全选筛选结果", select_visible)
+        clear_button = bulk_button("清空勾选", clear_selection)
+        delete_button = bulk_button("批量删除", delete_selection, RED)
+        win.bind('<Destroy>', clean_up, add='+')
+        for variable in (query, craft, mode):
+            variable.trace_add('write', render_decks)
+        tk.Button(footer, text="刷新战绩", command=refresh_stats, bg=BG2, fg=FG,
                   relief="flat", font=self.f_s).pack(side="left")
-        tk.Button(bar, text="关闭", command=win.destroy, bg=BG2, fg=DIM,
+        tk.Button(footer, text="关闭", command=win.destroy, bg=BG2, fg=DIM,
                   relief="flat", bd=0, padx=14, pady=5,
                   font=self.f_s, cursor="hand2").pack(side="right")
+        render_decks()
+        refresh_library()
+
 
     def open_tracker_settings(self):
         import deck_tracker as tracker
         cfg = tracker.window_settings()
-        dlg = SettingsDialog(self.root, "记牌器设置", 440, 430)
+        dlg = SettingsDialog.open(self.root, "记牌器设置", 440, 470, scrollable=True)
+        if dlg is None:
+            return
+        dlg.check("在效果悬浮窗显示「背景故事」切换按钮", "show_lore", cfg["show_lore"])
+        dlg.check("显示双方随从攻击力悬浮窗", "show_board_attack", cfg["show_board_attack"])
+        dlg.check("显示自己已打出牌", "show_played", cfg["show_played"])
         dlg.slider("窗口宽度", "width", 260, 900, 10, cfg["width"], "{:.0f}")
         dlg.slider("窗口高度", "height", 200, 1080, 10, cfg["height"], "{:.0f}")
         dlg.check("按内容自动调整高度", "auto", cfg["auto"])
         dlg.slider("字号", "font", 7, 20, 1, cfg["font"], "{:.0f}")
         dlg.check("锁定记牌器（鼠标穿透，取消可解锁）", "locked", cfg["locked"])
         dlg.check("显示敌方公开牌", "show_public", cfg["show_public"])
-        dlg.check("显示自己已打出牌", "show_played", cfg["show_played"])
         def apply():
             options = {k: int(dlg.vars[k].get()) for k in ("width", "height", "font")}
             options["auto"] = bool(dlg.vars["auto"].get())
-            for key in ("show_public", "show_played"):
+            for key in ("show_public", "show_played", "show_lore", "show_board_attack"):
                 options[key] = bool(dlg.vars[key].get())
             options["locked"] = bool(dlg.vars["locked"].get())
             save_json(tracker.WINDOW_SETTINGS, options)
@@ -1774,11 +2073,11 @@ class App:
     def open_deck_tracker(self):
         try:
             import deck_tracker
-            try:
-                self._ensure_frida()
-            except Exception as exc:
-                print("记牌器：实时读取启动异常：%s" % exc)
-            deck_tracker.open(self.root)
+            tracker = deck_tracker.open(self.root)
+            if tracker is None:
+                ui_theme.themed_config(self.sv_status, self.console_colors, text="另一个助手已打开记牌器", fg=DIM)
+                return
+            self._tracker_window = tracker
         except Exception as exc:
             import traceback
             detail = traceback.format_exc()
@@ -1788,6 +2087,8 @@ class App:
                 output.write("记牌器窗口打开失败：%s\n%s\n" % (exc, detail))
             from tkinter import messagebox
             messagebox.showerror("记牌器打不开", "记牌器窗口创建失败：%s\n\n完整信息已写入 logs/console-app.log" % exc, parent=self.root)
+            return
+        self._watch_deck_reader()
 
 
     def open_ai_settings(self):
@@ -1810,6 +2111,8 @@ class App:
             print("AI 陪玩已启动")
         except Exception as e:
             print("AI 陪玩启动失败：%s" % e)
+        else:
+            self._watch_deck_reader()
 
     def _ensure_frida(self):
         """Check and recover readers off the Tk event loop."""
@@ -1818,20 +2121,42 @@ class App:
             self._reader_supervisor = ReaderSupervisor(HERE, self.procs)
         self._reader_supervisor.ensure()
 
+    def _watch_deck_reader(self):
+        if self.tab != "sv":
+            return
+        tracker = getattr(self, "_tracker_window", None)
+        visible = tracker is not None and not getattr(tracker, "_closing", False)
+        try:
+            music = getattr(self, "_card_music", None)
+            music_active = (music is not None and music.badge.winfo_exists() and music.enabled
+                            and any(isinstance(rule, dict) and rule.get("path") for rule in music.rules.values()))
+            if visible or music_active:
+                self._ensure_frida()
+                return
+            pet = self.procs.get("companion")
+            companion_active = False
+            if pet is not None and pet.poll() is None:
+                import companion
+                companion_active = bool(companion.load_config().get("enabled"))
+            if companion_active or load_json(CONSOLE_SET, DEFAULT_CONSOLE).get("running", {}).get("frida"):
+                self._ensure_frida()
+        except Exception as exc:
+            print("记牌器：实时读取启动异常：%s" % exc, flush=True)
+
 
     def _group(self, label, key, settings_cmd):
         box = tk.Frame(self.page_hj, bg=BG2)
-        box.pack(fill="x", padx=12, pady=4)
+        box.pack(fill="x", padx=12, pady=5)
         left = tk.Frame(box, bg=BG2)
-        left.pack(side="left", fill="x", expand=True, padx=8, pady=6)
+        left.pack(side="left", fill="x", expand=True, padx=10, pady=8)
         tk.Label(left, text=label, bg=BG2, fg=FG, font=self.f_s,
                  anchor="w").pack(fill="x")
         lbl = tk.Label(left, text="状态：—", bg=BG2, fg=DIM, font=self.f_s,
                        anchor="w")
-        lbl.pack(fill="x")
+        lbl.pack(fill="x", pady=(2, 0))
         self.labels[key] = lbl
         right = tk.Frame(box, bg=BG2)
-        right.pack(side="right", padx=8, pady=6)
+        right.pack(side="right", padx=10, pady=8)
         tk.Button(right, text="设置", command=settings_cmd, bg=BG, fg=GOLD,
                   relief="flat", bd=0, padx=10, pady=4, font=self.f_s,
                   cursor="hand2").pack(side="right")
@@ -1839,20 +2164,22 @@ class App:
                   bg=BG, fg=DIM, relief="flat", bd=0, padx=8, pady=4,
                   font=self.f_s, cursor="hand2").pack(side="right", padx=4)
 
+        ui_theme.divider(self.page_hj).pack(fill="x", padx=14)
+
     # ---------------- 阵容统计（服务器门控） ----------------
     def _meta_group(self):
         st = meta_client.state()
         box = tk.Frame(self.page_hj, bg=BG2)
-        box.pack(fill="x", padx=12, pady=4)
+        box.pack(fill="x", padx=12, pady=5)
         left = tk.Frame(box, bg=BG2)
-        left.pack(side="left", fill="x", expand=True, padx=8, pady=6)
+        left.pack(side="left", fill="x", expand=True, padx=10, pady=8)
         tk.Label(left, text="阵容统计", bg=BG2, fg=FG, font=self.f_s,
                  anchor="w").pack(fill="x")
         self.meta_status = tk.Label(left, text=st["reason"],
                  bg=BG2, fg=DIM, font=self.f_s, anchor="w")
-        self.meta_status.pack(fill="x")
+        self.meta_status.pack(fill="x", pady=(2, 0))
         right = tk.Frame(box, bg=BG2)
-        right.pack(side="right", padx=8, pady=6)
+        right.pack(side="right", padx=10, pady=8)
         self.meta_open = tk.Button(right, text="打开", command=self.open_meta_page, bg=BG, fg=GOLD,
                   relief="flat", bd=0, padx=10, pady=4, font=self.f_s,
                   cursor="hand2", state="normal" if st["available"] else "disabled")
@@ -1860,6 +2187,8 @@ class App:
         tk.Button(right, text="设置", command=self.open_meta_settings, bg=BG,
                   fg=DIM, relief="flat", bd=0, padx=8, pady=4, font=self.f_s,
                   cursor="hand2").pack(side="right", padx=4)
+
+        ui_theme.divider(self.page_hj).pack(fill="x", padx=14)
 
     def _rebuild_meta_entry(self):
         st = meta_client.state()
@@ -1879,7 +2208,9 @@ class App:
     def open_meta_settings(self):
         """统计服务器：地址 + 启用。保存时探测一次（未连接就撤掉入口）。"""
         cfg = meta_client.load_settings()
-        dlg = SettingsDialog(self.root, "阵容统计 · 服务器", 470, 330)
+        dlg = SettingsDialog.open(self.root, "阵容统计 · 服务器", 470, 330)
+        if dlg is None:
+            return
         dlg.section("统计服务器")
         dlg.check("启用统计（连接后收集数据）", "meta_on",
                   bool(cfg.get("enabled")))
@@ -2271,10 +2602,17 @@ class App:
         except Exception:
             pass
         try:
-            proc = subprocess.Popen(
-                [PY, os.path.join(HERE, "app.py"), "--delay", "6"],
-                cwd=HERE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            args = [PY, os.path.join(HERE, "app.py"), "--delay", "6"]
+            host = os.path.join(HERE, "svwb-console.exe")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = None
+            if os.path.isfile(host):
+                try:
+                    proc = subprocess.Popen([host, *args], cwd=HERE, creationflags=flags)
+                except OSError:
+                    pass
+            if proc is None:
+                proc = subprocess.Popen(args, cwd=HERE, creationflags=flags)
             print("正在重启控制台（新进程 PID %s）" % proc.pid)
         except Exception as e:
             print("重启控制台失败：%s" % e)
@@ -2311,7 +2649,7 @@ class App:
             p = self.procs.get(key)
             alive = bool(p and p.poll() is None)
             txt = "状态：" + ("运行中" if alive else "已停止")
-            lbl.config(text=txt, fg=GREEN if alive else RED)
+            ui_theme.themed_config(lbl, self.console_colors, text=txt, fg=GREEN if alive else RED)
 
     def _check_show_request(self):
         path = _console_show_request()
@@ -2326,6 +2664,13 @@ class App:
         self._check_show_request()
         self._update_status()
         self._apply_style()
+        try:
+            deck_stamp = os.stat(self._decks_path()).st_mtime_ns
+        except OSError:
+            deck_stamp = None
+        if deck_stamp != getattr(self, '_active_deck_stamp', None):
+            self._active_deck_stamp = deck_stamp
+            self._refresh_deck_status()
         # AI 陪玩状态：已启用/未启用（读 companion 配置，设置改完自动刷新）
         try:
             import companion as _comp
@@ -2334,11 +2679,11 @@ class App:
                 prov = str(ac.get("provider") or "").strip().split("（")[0].strip()
                 model = str(ac.get("model") or "").strip()
                 label = " / ".join(x for x in (prov, model) if x)
-                self.ai_status.config(
+                ui_theme.themed_config(self.ai_status, self.console_colors,
                     text=("运行中 · " if self.procs.get("companion") is not None and self.procs["companion"].poll() is None
                           else "已配置 · 陪玩已关闭 · ") + (label or "未选择模型"), fg=GREEN)
             else:
-                self.ai_status.config(text="未启用", fg=DIM)
+                ui_theme.themed_config(self.ai_status, self.console_colors, text="未启用", fg=DIM)
         except Exception:
             pass
         # 自动识别：幻境「准备界面」和「对局界面」特征不同，暂不启用
@@ -2358,12 +2703,7 @@ class App:
         now = time.time()
         if now - getattr(self, "_last_frida_watchdog", 0) >= 5:
             self._last_frida_watchdog = now
-            try:
-                cs = load_json(CONSOLE_SET, DEFAULT_CONSOLE)
-                if cs.get("running", {}).get("frida") and str(cs.get("tab") or "hj") == "sv":
-                    self._ensure_frida()
-            except Exception:
-                pass
+            self._watch_deck_reader()
         if getattr(self, "_last_snapshot_cleanup", 0) == 0:
             self._last_snapshot_cleanup = now
             cleanup_snapshots()
@@ -2378,7 +2718,9 @@ class App:
     # ---------------- 设置 ----------------
     def open_overlay_settings(self):
         ov = load_json(OVERLAY_SET, DEFAULT_OVERLAY)
-        dlg = SettingsDialog(self.root, "胜率悬浮层 · 设置", 420, 410)
+        dlg = SettingsDialog.open(self.root, "胜率悬浮层 · 设置", 420, 410)
+        if dlg is None:
+            return
 
         def preview_ov(key, v):
             try:
@@ -2437,7 +2779,9 @@ class App:
 
     def open_panel_settings(self):
         pn = load_json(PANEL_SET, DEFAULT_PANEL)
-        dlg = SettingsDialog(self.root, "战绩面板 · 设置", 420, 390)
+        dlg = SettingsDialog.open(self.root, "战绩面板 · 设置", 420, 390)
+        if dlg is None:
+            return
 
         def preview(key, v):
             # 实时预览：写文件（面板每 500ms 轮询读取并立即应用），
@@ -2502,7 +2846,9 @@ class App:
         """悬浮窗 · 设置（不透明度/字号热生效，宽高重启生效）"""
         st = load_json(LEADER_SET, DEFAULT_LEADER)
         st.pop("follow", None)   # 跟随战绩面板的旧字段：已废弃，不再写回
-        dlg = SettingsDialog(self.root, "悬浮窗 · 设置", 440, 310)
+        dlg = SettingsDialog.open(self.root, "悬浮窗 · 设置", 440, 310)
+        if dlg is None:
+            return
         init_w = int(st.get("w", 320))
         init_h = int(st.get("h", 160))
 
@@ -2538,11 +2884,65 @@ class App:
 
         dlg.buttons(apply, label="应用")
 
-    def open_console_settings(self):
-        """控制台自己的设置：不透明度 + 关闭按钮行为（console-settings.json）"""
+    def open_console_settings(self, initial_category="外观"):
+        """Open the categorized console settings."""
+        existing = getattr(self, "_console_settings_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            existing.focus_set()
+            return
         cs = load_json(CONSOLE_SET, DEFAULT_CONSOLE)
         ov = load_json(OVERLAY_SET, DEFAULT_OVERLAY)
-        dlg = SettingsDialog(self.root, "控制台 · 设置", 480, 440)
+
+        def save_console_settings():
+            cs["closePreference"] = self.close_action
+            save_json(CONSOLE_SET, cs)
+
+        dlg = SettingsDialog.open(self.root, "控制台 · 设置", 520, 650, scrollable=True)
+        if dlg is None:
+            return
+        self._console_settings_window = dlg.w
+        original_theme = ui_theme.console_theme_key(cs.get("theme"))
+        theme_var = tk.StringVar(dlg.w, value=original_theme)
+        saved_theme = original_theme
+        container = dlg.body
+        navigation = tk.Frame(dlg.w, bg=BG)
+        navigation.pack(fill="x", padx=16, pady=(6, 0), before=dlg._settings_canvas.master)
+        categories = ("外观", "直播", "性能", "通用")
+        pages = {name: tk.Frame(container, bg=BG) for name in categories}
+        tabs = {}
+        current = None
+
+        def select_category(name):
+            nonlocal current
+            if current == name:
+                return
+            from page_artwork import settings_layout
+            previous = pages.get(current)
+            with settings_layout(dlg.w, dlg._settings_canvas, previous):
+                if previous is not None:
+                    previous.pack_forget()
+                current = name
+                pages[name].pack(fill="x")
+                for key, button in tabs.items():
+                    ui_theme.themed_config(button, ui_theme.palette(theme_var.get()),
+                                     bg="#352c21" if key == name else BG2,
+                                     fg=GOLD_HI if key == name else FG)
+                show_stream_preview()
+            if name == "性能":
+                load_gpu_choices()
+
+        for name in categories:
+            button = tk.Button(navigation, text=name, command=lambda name=name: select_category(name),
+                               bg=BG2, fg=FG, font=dlg.f_s, relief="flat", bd=0,
+                               padx=4, pady=6, cursor="hand2")
+            button.pack(side="left", fill="x", expand=True, padx=(0, 3))
+            tabs[name] = button
+
+        dlg.body = pages["通用"]
+        if getattr(self, "update_panel", None) is not None:
+            self.update_panel.populate(dlg, BG, FG, DIM)
+        dlg.body = pages["外观"]
 
         def live_alpha(v):
             try:
@@ -2550,7 +2950,7 @@ class App:
                 self.root.attributes("-alpha", a)
                 self.console_alpha = a
                 cs["consoleAlpha"] = round(a, 2)
-                save_json(CONSOLE_SET, cs)
+                save_console_settings()
             except Exception:
                 pass
 
@@ -2568,7 +2968,7 @@ class App:
                     try:
                         self._apply_console_fonts(fs)
                         cs["font_size"] = fs
-                        save_json(CONSOLE_SET, cs)
+                        save_console_settings()
                     except Exception:
                         pass
 
@@ -2591,7 +2991,7 @@ class App:
                     try:
                         self._apply_console_fonts(self.console_font_size, sc)
                         cs["scale"] = round(sc, 2)
-                        save_json(CONSOLE_SET, cs)
+                        save_console_settings()
                     except Exception:
                         pass
 
@@ -2600,6 +3000,47 @@ class App:
                 pass
 
         dlg.section("外观")
+        from tkinter import messagebox
+        import splash_gallery
+        import page_artwork
+        art_row = tk.Frame(dlg.body, bg=BG)
+        art_row.pack(fill="x", pady=3)
+        tk.Button(art_row, text="选择加载画面…", command=lambda: splash_gallery.open_gallery(dlg.w),
+                  bg=BG2, fg=GOLD, relief="flat", font=dlg.f_s).pack(side="left")
+        def choose_console_background():
+            splash_gallery.open_gallery(dlg.w,"console",
+                on_apply=lambda path, motion, fps: page_artwork.apply_background(
+                    self.root, path, motion, fps))
+        tk.Button(art_row, text="选择控制台背景…", command=choose_console_background, bg=BG2,
+                  fg=GOLD, relief="flat", font=dlg.f_s).pack(side="left", padx=6)
+        for label, keys in (("深色主题", (ui_theme.DEFAULT_CONSOLE_THEME, "obsidian", "ocean")),
+                            ("浅色主题", ("ivory", "mist", "tea", "pink"))):
+            row = tk.Frame(dlg.body, bg=BG)
+            row.pack(fill="x", pady=(5, 2))
+            tk.Label(row, text=label, bg=BG, fg=FG, font=dlg.f_s,
+                     width=13, anchor="w").pack(side="left")
+            for key in keys:
+                tk.Radiobutton(row, text=ui_theme.CONSOLE_THEMES[key], variable=theme_var,
+                               value=key, bg=BG, fg=FG, activebackground=BG2,
+                               selectcolor=SELECT, font=dlg.f_s, bd=0,
+                               highlightthickness=0, cursor="hand2").pack(side="left")
+
+        def preview_theme(*_):
+            colors = ui_theme.palette(theme_var.get())
+            self.console_colors = colors
+            ui_theme.paint_console(self.root, colors)
+            App._refresh_music_theme(self)
+
+        def restore_theme(event):
+            if event.widget is dlg.w:
+                self._console_settings_window = None
+                self.console_theme = saved_theme
+                self.console_colors = ui_theme.palette(saved_theme)
+                if self.root.winfo_exists():
+                    ui_theme.paint_console(self.root, self.console_colors)
+                    App._refresh_music_theme(self)
+
+
         dlg.slider("不透明度", "console_alpha", 0.4, 1.0, 0.05,
                    self.console_alpha, "{:.2f}", on_change=live_alpha)
         dlg.slider("字号", "console_font", 8, 14, 1,
@@ -2608,47 +3049,94 @@ class App:
                    getattr(self, "console_scale", 1.0), "{:.2f}",
                    on_change=live_scale)
 
-        dlg.section("AI 陪玩")
-
-        def _open_ai(d):
-            try:
-                import ai_settings
-                ai_settings.open_settings(d.w)
-            except Exception:
-                pass
-
-        tk.Button(dlg.body, text="打开 AI 设置（API Key / 语音）",
-                  command=lambda: _open_ai(dlg), bg=BG2, fg=GOLD,
-                  relief="flat", bd=0, padx=10, pady=3, font=dlg.f_s,
-                  activebackground=BG, cursor="hand2").pack(anchor="w",
-                                                           pady=(2, 0))
-        tk.Label(dlg.body, text="没填 API Key 时陪玩不启用、不联网",
-                 bg=BG, fg=GOLD2, font=dlg.f_s, anchor="w").pack(fill="x")
-
+        dlg.body = pages["直播"]
+        import stream_settings
         dlg.section("直播设定")
-        live_var = dlg.check("直播模式（不透明背景）", "console_live",
+        live_var = dlg.check("直播模式", "console_live",
                              bool(ov.get("liveMode", False)))
+        capture_var = dlg.radio_row(
+            "OBS 采集方式", "streamCapture", stream_settings.capture_mode(ov),
+            ((stream_settings.DISPLAY, "显示器采集"), (stream_settings.COMPOSITE, "合成窗口")),
+        )
 
         def live_mode(*_a):
             try:
                 ov["liveMode"] = bool(live_var.get())
+                ov["streamCapture"] = capture_var.get()
                 save_json(OVERLAY_SET, ov)
-                print("直播模式：" + ("开启（OBS 可窗口采集）"
-                                      if ov["liveMode"] else "关闭（透明）"))
             except Exception:
                 pass
+            show_stream_preview()
 
-        live_var.trace_add("write", live_mode)
-        tk.Label(dlg.body,
-                 text="开启后，影之诗和影之幻境共用直播模式。OBS 可分别采集记牌器、宠物和气泡、幻境面板。",
-                 bg=BG, fg=DIM, font=dlg.f_s, justify="left", anchor="w",
-                 wraplength=430).pack(fill="x", pady=(2, 0))
+        capture_hint = tk.Label(dlg.body, bg=BG, fg=DIM, font=dlg.f_s, justify="left",
+                                anchor="w", wraplength=430)
+        capture_hint.pack(fill="x", padx=(20, 0), pady=(2, 4))
+        from stream_preview import StreamPreview
+        preview_slot = tk.Frame(dlg.body, bg=BG)
+        preview = StreamPreview(preview_slot, dlg.f_s)
+        preview.pack(fill="x")
+        output_button = tk.Button(preview_slot, text="显示 OBS 合成窗口", bg=BG2, fg=GOLD,
+                                  font=dlg.f_s, relief="flat", bd=0, padx=8, pady=3,
+                                  command=lambda: self._stream_output_mode(True))
 
+        def show_stream_preview():
+            enabled = bool(live_var.get())
+            if capture_var.get() == stream_settings.COMPOSITE:
+                capture_hint.configure(text="在 OBS 添加「窗口采集」，选择「影之诗 · 直播合成」。\n"
+                                            "添加「色键」滤镜，颜色设为 #FF00FF。")
+                output_button.pack(anchor="e", pady=(4, 0))
+            else:
+                capture_hint.configure(text="在 OBS 添加「显示器采集」，选择游戏所在的屏幕。\n"
+                                            "卡牌字幕和其他悬浮层随屏幕一起采集。")
+                output_button.pack_forget()
+            if enabled:
+                preview_slot.pack(fill="x", pady=(6, 2))
+            else:
+                preview_slot.pack_forget()
+            preview.set_enabled(enabled and current == "直播")
+
+        dlg.body = pages["性能"]
         dlg.section("显卡（Live2D 宠物 / 字幕）")
-        _gpus, _gpu_idx = [], -1
-        try:
-            import gpu_select
-            _gpus = gpu_select.list_gpus()
+        live_var.trace_add("write", live_mode)
+        capture_var.trace_add("write", live_mode)
+        show_stream_preview()
+        _gpus = []
+        gpu_page = pages["性能"]
+        gpu_row = tk.Frame(gpu_page, bg=BG)
+        gpu_row.pack(fill="x", pady=(2, 0))
+        gpu_status = tk.Label(gpu_row, text="正在读取显卡…", bg=BG, fg=DIM, font=dlg.f_s)
+        gpu_status.pack(anchor="w")
+        gpu_results = SimpleQueue()
+        gpu_started = False
+
+        def load_gpu_choices():
+            nonlocal gpu_started
+            if gpu_started:
+                return
+            gpu_started = True
+            def scan():
+                try:
+                    import gpu_select
+                    gpu_results.put(gpu_select.list_gpus())
+                except Exception as exc:
+                    gpu_results.put(exc)
+            threading.Thread(target=scan, daemon=True, name="console-gpu-list").start()
+            self.root.after(60, show_gpu_choices)
+
+        def show_gpu_choices():
+            nonlocal _gpus
+            if not dlg.w.winfo_exists():
+                return
+            try:
+                result = gpu_results.get_nowait()
+            except Empty:
+                self.root.after(60, show_gpu_choices)
+                return
+            if isinstance(result, Exception):
+                gpu_status.configure(text="显卡设置不可用")
+                return
+            _gpus = result
+            gpu_status.destroy()
             # 当前选择按「显卡序号」记录（-1 = 自动），换机器时序号对不上就回自动
             try:
                 _gpu_idx = int(cs.get("gpu_index", -1))
@@ -2662,60 +3150,45 @@ class App:
                          "核显" if _g["kind"] == "integrated" else "显卡")
                 _vram = (" · %d GB" % round(_g["vram_mb"] / 1024)) if _g["vram_mb"] else ""
                 _opts.append((str(_i), "%s（%s%s）" % (_g["name"], _kind, _vram)))
-            _row = tk.Frame(dlg.body, bg=BG)
-            _row.pack(fill="x", pady=(2, 0))
-            _gpu_var = tk.StringVar(value=str(_gpu_idx))
+            _gpu_var = tk.StringVar(dlg.w, value=str(_gpu_idx))
             dlg.vars["gpu_index"] = _gpu_var
             for _val, _lab in _opts:
-                tk.Radiobutton(_row, text=_lab, variable=_gpu_var, value=_val,
+                tk.Radiobutton(gpu_row, text=_lab, variable=_gpu_var, value=_val,
                                bg=BG, fg=FG, selectcolor=SELECT,
                                activebackground=BG2, activeforeground="#ffffff",
                                font=dlg.f_s, anchor="w", justify="left",
                                highlightthickness=0).pack(anchor="w")
-            tk.Label(dlg.body,
+            tk.Label(gpu_page,
                      text="选独显 / 核显会写进 Windows「图形设置」，重启助手生效。\n"
                           "Windows 只区分「高性能 / 省电」两档，所以选哪块卡等价于选那一档。\n"
                           "Live2D 走 OpenGL；若没效果，可在 NVIDIA 控制面板 → "
                           "管理 3D 设置 → 程序设置里把 pythonw.exe 单独指定为高性能。",
                      bg=BG, fg=DIM, font=dlg.f_s, justify="left", anchor="w",
                      wraplength=430).pack(fill="x", pady=(2, 0))
-        except Exception as _gpu_err:
-            tk.Label(dlg.body, text="显卡设置不可用：%s" % _gpu_err,
-                     bg=BG, fg=DIM, font=dlg.f_s, anchor="w",
-                     wraplength=430).pack(fill="x")
+            ui_theme.paint_console(gpu_page, ui_theme.palette(theme_var.get()))
 
+        dlg.body = pages["通用"]
         dlg.section("关闭按钮行为")
-        mode_var = dlg.radio_row("点 ✕ 时", "closeAction",
-                                 str(cs.get("closeAction") or "minimize"),
-                                 (("minimize", "隐藏到托盘"),
-                                  ("exit", "退出程序")))
-
-        def live_close_action(*_a):
-            v = mode_var.get()
-            if v not in ("minimize", "exit"):
-                return
-            self.close_action = v
-            cs["closeAction"] = v
-            save_json(CONSOLE_SET, cs)
-            self._refresh_close_label()
-            print("控制台关闭行为已切换：" +
-                  ("隐藏到托盘" if v == "minimize" else "退出程序"))
-
-        mode_var.trace_add("write", live_close_action)
-        tk.Label(dlg.body,
-                 text="— 最小化：进任务栏（程序继续运行）\n"
-                      "✕ 关闭：按上面的选择执行",
-                 bg=BG, fg=DIM, font=dlg.f_s, justify="left", anchor="w",
-                 wraplength=420).pack(fill="x", pady=(8, 0))
+        mode_var = tk.StringVar(dlg.w, value=self.close_action)
+        dlg.w._close_preference = mode_var
+        for value, label in CLOSE_OPTIONS.items():
+            tk.Radiobutton(dlg.body, text=label, variable=mode_var, value=value,
+                           bg=BG, fg=FG, selectcolor=SELECT, activebackground=BG2,
+                           activeforeground=FG, font=dlg.f_s, highlightthickness=0,
+                           command=lambda v=value: self._choose_close_preference(v, dlg.w)
+                           ).pack(anchor="w", pady=2)
 
         def apply():
-            cs["closeAction"] = dlg.vars["closeAction"].get()
+            nonlocal saved_theme
+            cs["theme"] = theme_var.get()
             cs["consoleAlpha"] = round(float(dlg.vars["console_alpha"].get()), 2)
             cs["font_size"] = int(round(dlg.vars["console_font"].get()))
             cs["scale"] = round(float(dlg.vars["console_scale"].get()), 2)
             ov["liveMode"] = bool(dlg.vars["console_live"].get())
-            save_json(CONSOLE_SET, cs)
+            ov["streamCapture"] = capture_var.get()
+            save_console_settings()
             save_json(OVERLAY_SET, ov)
+            saved_theme = cs["theme"]
             # 显卡偏好（写 HKCU 的 UserGpuPreferences，重启助手生效）
             try:
                 if "gpu_index" in dlg.vars:
@@ -2733,20 +3206,24 @@ class App:
                     if _ok:
                         cs["gpu_index"] = _idx
                         cs["gpu_mode"] = _mode
-                        save_json(CONSOLE_SET, cs)
+                        save_console_settings()
                     print("显卡：" + _msg)
             except Exception as _e:
                 print("显卡设置失败：%s" % _e)
-            self.close_action = cs["closeAction"]
             self.console_alpha = cs["consoleAlpha"]
             self._apply_console_fonts(cs["font_size"], cs["scale"])
-            self._refresh_close_label()
             self._preview_console_alpha(self.console_alpha)
             dlg.w.destroy()
-            print("控制台关闭行为：" +
-                  ("隐藏到托盘" if self.close_action == "minimize" else "退出程序"))
 
+        dlg.body = container
         dlg.buttons(apply, label="应用")
+        select_category(initial_category if initial_category in pages else "外观")
+        # Polish before caching the original colors for live previews.
+        ui_theme.polish(dlg.w)
+        dlg.w._svwb_polished = True
+        theme_var.trace_add("write", preview_theme)
+        dlg.w.bind("<Destroy>", restore_theme, add="+")
+        ui_theme.paint_console(dlg.w, self.console_colors)
 
     def _preview_console_alpha(self, v):
         """拖动控制台不透明度滑块时实时生效（应用时再持久化）"""
@@ -2792,29 +3269,107 @@ class App:
         except Exception as e:
             print(f"（新建会话失败：{e}）")
 
-    def on_close(self):
-        """
-        ✕ 的行为由设置决定：
-          minimize → 隐藏到托盘（程序、判定器继续跑）
-          exit     → 真正退出（移除托盘图标 + 停子进程 + 清历史）
-        托盘不可用时 minimize 退化为「最小化到任务栏」，绝不悄悄退出。
+    def _choose_close_preference(self, action, window):
+        from tkinter import messagebox
+        try:
+            self._set_close_preference(action)
+        except OSError as exc:
+            var = getattr(window, "_close_preference", None)
+            if var is not None:
+                var.set(self.close_action)
+            messagebox.showerror("保存关闭选项失败", str(exc), parent=window)
+            return False
+        return True
 
-        ⚠️ 启动后 8 秒内的关闭请求一律忽略：
-           实测窗口刚建好时会收到一个**假的 WM_CLOSE**（无边框 + 托盘初始化期间），
-           结果控制台一启动就把自己收进托盘，用户以为程序没起来。
-        """
-        import time as _t
-        if _t.time() - getattr(self, "boot_at", 0) < 8.0:
-            print("（忽略启动阶段的关闭请求）")
+    def on_close(self):
+        if self.close_action != "ask":
+            self._run_close_action(self.close_action)
             return
-        if self.close_action == "minimize":
-            if self.tray_ok:
-                self.hide_to_tray()
+
+        def center_prompt(window):
+            window.update_idletasks()
+            width, height = window.winfo_reqwidth(), window.winfo_reqheight()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
+            W = ctypes.wintypes
+
+            class MonitorInfo(ctypes.Structure):
+                _fields_ = [("size", W.DWORD), ("monitor", W.RECT), ("work", W.RECT), ("flags", W.DWORD)]
+
+            user = ctypes.windll.user32
+            user.MonitorFromWindow.argtypes = [W.HWND, W.DWORD]
+            user.MonitorFromWindow.restype = W.HANDLE
+            user.GetMonitorInfoW.argtypes = [W.HANDLE, ctypes.POINTER(MonitorInfo)]
+            area = MonitorInfo()
+            area.size = ctypes.sizeof(area)
+            monitor = user.MonitorFromWindow(self.root.winfo_id(), 2)
+            window.geometry(f"{width}x{height}")
+            window.update_idletasks()
+            hwnd = int(window.frame(), 16)
+            bounds = W.RECT()
+            user.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+            if user.GetWindowRect(hwnd, ctypes.byref(bounds)):
+                x -= window.winfo_rootx() - bounds.left
+                y -= window.winfo_rooty() - bounds.top
+                width, height = bounds.right - bounds.left, bounds.bottom - bounds.top
+            if monitor and user.GetMonitorInfoW(monitor, ctypes.byref(area)):
+                x = max(area.work.left, min(x, area.work.right - width))
+                y = max(area.work.top, min(y, area.work.bottom - height))
+            user.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_int, ctypes.c_int, W.UINT]
+            user.SetWindowPos(hwnd, None, x, y, 0, 0, 0x15)
+
+        window = self._toplevel("关闭控制台", alpha=1.0, prepare=center_prompt)
+        if window is None:
+            return
+        window.resizable(False, False)
+        body = tk.Frame(window, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=(12, 10))
+        tk.Label(body, text="关闭窗口后，助手要继续运行吗？", bg=BG, fg=FG,
+                 font=self.f_s, anchor="w").pack(fill="x", pady=(0, 10))
+        choices = tk.Frame(body, bg=BG)
+        choices.pack(fill="x")
+        remember = tk.BooleanVar(window, False)
+
+        def choose(action):
+            if remember.get() and not self._choose_close_preference(action, window):
                 return
-            print("（托盘图标不可用：✕ 退化为最小化到任务栏）")
+            window.destroy()
+            self._run_close_action(action)
+
+        primary = None
+        for action in ("minimize", "exit"):
+            text = ("最小化到任务栏" if action == "minimize" and not self.tray_ok
+                    else CLOSE_OPTIONS[action])
+            button = tk.Button(choices, text=text, command=lambda value=action: choose(value),
+                               bg=BG2, fg=GOLD if action == "minimize" else FG,
+                               relief="flat", bd=0, padx=12, pady=6,
+                               font=self.f_s, cursor="hand2")
+            button.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            if primary is None:
+                primary = button
+        tk.Checkbutton(body, text="记住我的决定", variable=remember, bg=BG, fg=FG,
+                       selectcolor=SELECT, activebackground=BG, activeforeground=FG,
+                       highlightthickness=0, font=self.f_s, anchor="w"
+                       ).pack(fill="x", pady=(9, 0))
+        tk.Button(body, text="取消", command=window.destroy, bg=BG, fg=GOLD2,
+                  relief="flat", bd=0, padx=10, font=self.f_s,
+                  cursor="hand2").pack(anchor="e")
+        window.bind("<Escape>", lambda _: window.destroy())
+
+        def activate(event):
+            if event.widget is window:
+                window.grab_set()
+                primary.focus_set()
+        window.bind("<Map>", activate, add="+")
+
+    def _run_close_action(self, action):
+        if action == "exit":
+            self.quit_app()
+        elif self.tray_ok:
+            self.hide_to_tray()
+        else:
             self._minimize_to_taskbar()
-            return
-        self.quit_app()
 
 
 def _ensure_std_streams():
@@ -2842,7 +3397,7 @@ def _ensure_std_streams():
         sys.stderr = fh
 
 
-def main():
+def main(root=None, splash=None, on_ready=None):
     _ensure_std_streams()
     # 重启控制台时带 --delay N：等旧进程退出、释放单实例锁后再启动
     if "--delay" in sys.argv:
@@ -2853,34 +3408,68 @@ def main():
             time.sleep(2.0)
     try:
         import singleton
-        if not singleton.acquire("SvwbConsole"):
-            request_console_show()
-            print("控制台已经在运行，正在显示现有窗口")
-            return 0
+        already_running = not singleton.acquire("SvwbConsole")
     except Exception:
-        pass
+        already_running = False
+    if already_running:
+        if splash is not None:
+            splash.finish(root.quit)
+            root.mainloop()
+        request_console_show()
+        if on_ready is not None:
+            on_ready()
+        print("控制台已经在运行，正在显示现有窗口")
+        return 0
     try:
         import parent_guard
         parent_guard.write_pid()
     except Exception:
         pass
-    try:
-        import ui_dpi
-        ui_dpi.enable()
-    except Exception:
-        pass
-    root = tk.Tk()
+    from startup_splash import StartupSplash, create_root
+
+    if root is None:
+        root = create_root()
+    if splash is None:
+        try:
+            splash = StartupSplash(root)
+        except Exception as exc:
+            print("加载页未启用：", exc, flush=True)
+    if splash is not None:
+        splash.stage("正在打开影之诗助手", 55)
+        if on_ready is not None:
+            on_ready()
     try:
         import ui_icon
         ui_icon.set_window_icon(root)
     except Exception:
         pass
-    app = App(root)
+    if splash is not None:
+        splash.stage("正在打开影之诗助手", 84)
+    try:
+        app = App(root)
+    except Exception:
+        if splash is not None:
+            splash.close()
+        root.destroy()
+        raise
     def startup_ready():
+        if root.winfo_exists():
+            from page_artwork import show_console
+            show_console(root)
+            root.protocol("WM_DELETE_WINDOW", app.on_close)
+        if on_ready is not None:
+            on_ready()
         elapsed = time.perf_counter() - globals().get("_launch_started", time.perf_counter())
         print("控制台已就绪：%.3f 秒" % max(0, elapsed), flush=True)
-    root.after_idle(startup_ready)
-    root.mainloop()
+    if splash is not None:
+        splash.finish(startup_ready)
+    else:
+        root.after_idle(startup_ready)
+    try:
+        root.mainloop()
+    finally:
+        if splash is not None:
+            splash.close()
     try:
         import atexit, parent_guard
         parent_guard.clear_pid()

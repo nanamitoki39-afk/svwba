@@ -4,7 +4,9 @@
 import json
 import os
 import sys
+import threading
 import time
+from collections import Counter
 
 try:
     import frida
@@ -19,16 +21,7 @@ STOP_FILE = os.path.join(HERE, "logs", "_frida.stop")
 DEFAULT_WAIT = 7200
 
 JS = r"""
-(function () {
-  var ga = Process.findModuleByName("GameAssembly.dll");
-  if (!ga) throw new Error("GameAssembly.dll is not loaded");
-  function P(n, ret, args) {
-    var a = ga.findExportByName(n);
-    if (a === null) throw new Error("missing " + n);
-    return new NativeFunction(a, ret, args);
-  }
-  var domainGet = P("il2cpp_domain_get", "pointer", []);
-  var threadAttach = P("il2cpp_thread_attach", "pointer", ["pointer"]);
+function installReader(domain, P, ga) {
   var getAssemblies = P("il2cpp_domain_get_assemblies", "pointer", ["pointer","pointer"]);
   var asmImage = P("il2cpp_assembly_get_image", "pointer", ["pointer"]);
   var classFromName = P("il2cpp_class_from_name", "pointer", ["pointer","pointer","pointer"]);
@@ -37,11 +30,41 @@ JS = r"""
   var objClass = P("il2cpp_object_get_class", "pointer", ["pointer"]);
   var className = P("il2cpp_class_get_name", "pointer", ["pointer"]);
 
-  var domain = domainGet();
-  try { threadAttach(domain); } catch (e) {}
   var nPtr = Memory.alloc(Process.pointerSize);
   var asms = getAssemblies(domain, nPtr);
   var n = nPtr.readInt();
+  function deckOwnerClass() {
+    var ns = Memory.allocUtf8String("Wizard2.Presentation.RandomMatch");
+    var name = Memory.allocUtf8String("RandomMatchPresenter");
+    for (var index = 0; index < n; index++) {
+      var image = asmImage(asms.add(index * Process.pointerSize).readPointer());
+      var owner = classFromName(image, ns, name);
+      if (!owner.isNull()) return owner;
+    }
+    return null;
+  }
+  var ownerClass = null;
+  try { ownerClass = deckOwnerClass(); } catch (e) {}
+  send({deck_owner_class: ownerClass ? ownerClass.toString() : null});
+  if (ownerClass) {
+    var deckMethods = ["Awake", "ExecutePostTransitionAsync", "OnChangedBattleType",
+                       "OnChangeMatchingState", "BattleStart"];
+    var deckIter = Memory.alloc(Process.pointerSize), deckMethod;
+    while (!(deckMethod = classGetMethods(ownerClass, deckIter)).isNull()) {
+      if (deckMethods.indexOf(methodGetName(deckMethod).readUtf8String()) < 0) continue;
+      try {
+        var address = deckMethod.readPointer();
+        if (address.isNull()) continue;
+        let startsMatch = methodGetName(deckMethod).readUtf8String() === "BattleStart";
+        Interceptor.attach(address, {onEnter: function(args) {
+          try {
+            if (stopped || args[0].isNull() || !objClass(args[0]).equals(ownerClass)) return;
+            send({deck_presenter: args[0].toString(), deck_match_start: startsMatch});
+          } catch (e) { }
+        }});
+      } catch (e) { }
+    }
+  }
   // 本地结算画面直接接收玩家视角的 bool win。
   var battleEnded = false;
   function watchResults() {
@@ -312,6 +335,7 @@ JS = r"""
     queueSample();
   }
   var handView = null, viewClass = null, viewOffsets = null;
+  var publicTokenCards = null, publicAnimationSequence = 0;
   function shownHand() {
     if (!handView || !viewOffsets || opening || battleEnded) return null;
     try {
@@ -356,23 +380,70 @@ JS = r"""
       var fields = {player: member(k, "_allyPlayer"), list: member(pv, "_handCards"),
                     card: member(cv, "<CardId>k__BackingField"), uid: member(cv, "<UniqueId>k__BackingField")};
       if (Object.values(fields).every(function(value) { return value >= 0; })) viewOffsets = fields;
+      var displayRoot = member(k, "_serverData");
+      var finished = member(k, "<IsFinishedMulligan>k__BackingField");
+      var endFlags = ["IsReceivedResponseBattleEnd", "_isRetired", "_isFinishResultCutin"]
+        .map(function(name) { return member(k, name); });
+      var canRecover = displayRoot >= 0 && finished >= 0 &&
+                       endFlags.every(function(value) { return value >= 0; });
+      var lastDeckView = null, nextDeckViewHint = 0;
+      function reportDeckView(view, force) {
+        var now = Date.now();
+        if (endFlags.some(function(offset) { return offset >= 0 && view.add(offset).readU8() !== 0; })) return;
+        if (force || !lastDeckView || !lastDeckView.equals(view) || now >= nextDeckViewHint) {
+          lastDeckView = view;
+          nextDeckViewHint = now + 150;
+          send({deck_view: view.toString(), at: now});
+        }
+      }
       var watched = [];
       var it = Memory.alloc(Process.pointerSize), m;
       while (!(m = classGetMethods(k, it)).isNull()) {
         let method = methodGetName(m).readUtf8String();
-        if (["Update","UpdateView","ImmediateUpdate","AddHand","RemoveHand","GetHandCards"].indexOf(method) < 0) continue;
-        Interceptor.attach(m.readPointer(), {onEnter: function(args) {
-          if (stopped || battleEnded) return;
+        if (["Update","UpdateView","ImmediateUpdate","AddHand","RemoveHand","GetHandCards","DrawToken",
+             "InitBattleFormat"].indexOf(method) < 0) continue;
+        var implementation = m.readPointer();
+        if (implementation.isNull()) continue;
+        Interceptor.attach(implementation, {onEnter: function(args) {
+          if (stopped) return;
           // Shared native method bodies may also receive other classes.
           // Never replace a valid display owner with an unrelated object.
           try {
             if (args[0].isNull() || !objClass(args[0]).equals(viewClass)) return;
+            if (method === "InitBattleFormat") this.initializedDeckView = ptr(args[0].toString());
+            if (method === "Update") reportDeckView(ptr(args[0].toString()), false);
           } catch (e) { return; }
+          if (battleEnded) return;
+          var previousView = handView;
           handView = ptr(args[0].toString());
-          if (method === "ImmediateUpdate") {
+          if (method === "DrawToken") {
+            // Only the card animation explicitly shown to the local player.
+            if (!opening && publicTokenCards && args[3].toInt32() === 0 && args[4].toInt32() === 1) {
+              try {
+                var cards = publicTokenCards(args[1], args[2].toInt32());
+                if (cards) send({public_hand_event: {kind: "add", sequence: ++publicAnimationSequence,
+                  animation: true, view: handView.toString(), cards: cards}});
+              } catch (e) { }
+            }
+          } else if (method === "ImmediateUpdate") {
             try { acceptViewRoot(args[1]); } catch (e) { }
+          } else if (method === "Update" && canRecover && !opening &&
+                     (!usingViewRoot || !isPlayerState(selfRef) || !previousView || !previousView.equals(handView))) {
+            // Opening the tracker in an existing battle can miss ImmediateUpdate.
+            // The same live view retains the validated ally-first display root.
+            try {
+              if (handView.add(finished).readU8() !== 1 ||
+                  endFlags.some(function(offset) { return handView.add(offset).readU8() !== 0; })) return;
+              var root = handView.add(displayRoot).readPointer();
+              if (!root.isNull() && className(objClass(root)).readUtf8String() === "BattleViewServerData") {
+                acceptViewRoot(root);
+              }
+            } catch (e) { }
           }
         }, onLeave: function() {
+          if (this.initializedDeckView) {
+            try { reportDeckView(this.initializedDeckView, true); } catch (e) { }
+          }
           if (method === "AddHand" || method === "RemoveHand") queueSample();
         }});
         watched.push(method);
@@ -383,6 +454,93 @@ JS = r"""
     send({err: "BattleView unavailable"});
   }
   try { watchViewUpdates(); } catch (e) { send({err: "view update: " + e}); }
+
+  function watchPublicBattleLog() {
+    var byName = P("il2cpp_class_get_field_from_name", "pointer", ["pointer", "pointer"]);
+    var offset = P("il2cpp_field_get_offset", "int", ["pointer"]);
+    var offsets = new Map();
+    function field(object, name) {
+      if (object.isNull()) return null;
+      var klass = objClass(object);
+      var key = klass.toString() + "/" + name;
+      if (!offsets.has(key)) {
+        var info = byName(klass, Memory.allocUtf8String("<" + name + ">k__BackingField"));
+        offsets.set(key, info.isNull() ? -1 : offset(info));
+      }
+      var at = offsets.get(key);
+      return at >= 16 ? object.add(at) : null;
+    }
+    function number(object, name) {
+      var at = field(object, name);
+      return at ? at.readS32() : null;
+    }
+    function flag(object, name) {
+      var at = field(object, name);
+      return at ? at.readU8() : null;
+    }
+    function reference(object, name) {
+      var at = field(object, name);
+      return at ? at.readPointer() : ptr(0);
+    }
+    publicTokenCards = function(list, amount) {
+      if (amount === null || amount < 1 || amount > 10 || list.isNull()) return null;
+      var count = list.add(0x18).readS32();
+      var array = list.add(0x10).readPointer();
+      if (array.isNull() || count < amount || count > 80 || array.add(0x18).readS32() < count) return null;
+      var cards = [];
+      // The trailing entries overflowed the hand. They were never added.
+      for (var i = 0; i < amount; i++) {
+        var card = array.add(0x20 + i * Process.pointerSize).readPointer();
+        var uid = number(card, "UniqueId"), cid = number(card, "CardId");
+        if (uid === null || uid <= 0 || cid === null || cid < 10000000 || cid > 99999999) return null;
+        cards.push({uid: uid, cardId: cid});
+      }
+      return cards;
+    };
+    function publicEvent(response) {
+      if (response.isNull()) return null;
+      var type = className(objClass(response)).readUtf8String();
+      if (["BattleResponseHandToken", "BattleResponsePlayHide", "BattleResponsePlayOpen"].indexOf(type) < 0) return null;
+      var sequence = number(response, "SequenceNumber");
+      if (sequence === null || sequence < 0) return null;
+      if (type === "BattleResponseHandToken") {
+        // The displayed battle log shows names only for an explicitly open addition.
+        if (flag(response, "IsAlly") !== 0 || flag(response, "IsOpen") !== 1) return null;
+        var amount = number(response, "AddNum");
+        var list = reference(response, "Cards");
+        var shown = publicTokenCards(list, amount);
+        return shown ? {kind: "add", sequence: sequence, cards: shown} : null;
+      }
+      if (type === "BattleResponsePlayHide") {
+        var played = reference(response, "Card");
+        return {kind: "play", sequence: sequence, uid: number(played, "UniqueId"),
+                cardId: number(played, "CardId")};
+      }
+      if (flag(response, "IsAlly") !== 0) return null;
+      return {kind: "play", sequence: sequence, uid: number(response, "PlayUniqueId"),
+              cardId: number(response, "PlayCardId")};
+    }
+    var ns = Memory.allocUtf8String("Wizard2.View"), name = Memory.allocUtf8String("BattleUIFacade");
+    for (var i = 0; i < n; i++) {
+      var klass = classFromName(asmImage(asms.add(i * Process.pointerSize).readPointer()), ns, name);
+      if (klass.isNull()) continue;
+      var iter = Memory.alloc(Process.pointerSize), method;
+      while (!(method = classGetMethods(klass, iter)).isNull()) {
+        if (methodGetName(method).readUtf8String() !== "AddBattleLog") continue;
+        Interceptor.attach(method.readPointer(), {onEnter: function(args) {
+          if (stopped || opening || battleEnded) return;
+          try {
+            var event = publicEvent(args[1]);
+            if (!event) return;
+            send({public_hand_event: event});
+            queueSample();
+          } catch (e) { }
+        }});
+        return;
+      }
+    }
+  }
+  try { watchPublicBattleLog(); } catch (e) { send({err: "public battle log: " + e}); }
 
   var returnCounts = {}, returnSteps = {};
   var playedFromHand = {}, playedSteps = {}, handDepartures = {};
@@ -439,7 +597,7 @@ JS = r"""
         previousHands.clear(); previousTurn = -1;
         lastStep = -1; usingViewRoot = false; handView = null; opening = true; confirmedSide = null; allyCards = []; finishRoot = null;
         selfRef = null; enemyRef = null;
-        send({idle: true, at: Date.now()});
+        send({idle: true, opening: true, at: Date.now()});
       },
       BattleResponseMulligan: function(args) {
         if (!(args[3].toUInt32() & 1)) return;
@@ -515,7 +673,7 @@ JS = r"""
       var obj = addr;
       var deck = obj.add(32).readS32();
       var life = obj.add(36).readS32();
-      if (deck < 0 || deck > 45 || life < 0 || life > 30) return false;
+      if (deck < 0 || deck > 999 || life < 0 || life > 30) return false;
       if (!isPlayerState(obj)) return false;
       if (isPlayerState(selfRef) && selfRef.toString() === obj.toString()) return false;
       selfRef = obj;
@@ -620,7 +778,7 @@ JS = r"""
     if (stopped) return;
     var now = Date.now();
     if (battleEnded) {
-      if (now - lastIdle >= 2000) {
+      if (now - lastIdle >= 150) {
         lastIdle = now;
         send({idle: true, ended: true, at: now});
       }
@@ -632,9 +790,9 @@ JS = r"""
         lastScan = now;
         try { scanForMpo(); } catch (e) {}
       }
-      if (now - lastIdle >= 2000) {
+      if (now - lastIdle >= 150) {
         lastIdle = now;
-        send({idle: true, at: now});
+        send({idle: true, opening: opening, at: now});
       }
       // idle 持续 15 秒且已知 vtable：请求外部扫描（不注入、不卡）
       if (!idleSince) { idleSince = now; }
@@ -668,7 +826,7 @@ JS = r"""
         returnCounts: returnCounts, playedFromHand: playedFromHand,
         hand: displayed ? displayed.ids : (ready && !externalHand ? readArr(handPtr, "hand", uids) : []),
         // Public opponent cards do not depend on a stable ally-hand animation.
-        publicView: ready && handView && objClass(handView).equals(viewClass) ? handView.toString() : null,
+        publicView: handView && objClass(handView).equals(viewClass) ? handView.toString() : null,
         handSource: displayed ? "visible" : "snapshot",
         handUids: displayed ? displayed.uids : uids, handDepartures: handDepartures,
         externalHand: externalHand,
@@ -693,7 +851,7 @@ JS = r"""
       if (info.hand === null || !handPtr.equals(me.add(16).readPointer())) return;
       if (typeof info.deck !== "number" || typeof info.life !== "number"
           || typeof info.turn !== "number") return;
-      if (info.deck < 0 || info.deck > 45 || info.life < 0 || info.life > 30
+      if (info.deck < 0 || info.deck > 999 || info.life < 0 || info.life > 30
           || info.turn < 0 || info.turn > 60 || info.hand.length > 10) return;
       // 换绑后 600ms 内不采样（对象可能还没初始化，读出来是空/垃圾）
       if (now - lastBindAt < 600) return;
@@ -791,6 +949,26 @@ JS = r"""
     selfRef = null; enemyRef = null;
     return true;
   }};
+}
+(function () {
+  var ga = Process.findModuleByName("GameAssembly.dll");
+  if (!ga) throw new Error("GameAssembly.dll is not loaded");
+  function P(n, ret, args) {
+    var a = ga.findExportByName(n);
+    if (a === null) throw new Error("missing " + n);
+    return new NativeFunction(a, ret, args);
+  }
+  var domain = P("il2cpp_domain_get", "pointer", [])();
+  var attach = P("il2cpp_thread_attach", "pointer", ["pointer"]);
+  var detach = P("il2cpp_thread_detach", "void", ["pointer"]);
+  var current = P("il2cpp_thread_current", "pointer", []);
+  // Only the synchronous metadata setup needs the agent thread registered.
+  var attachedHere = current().isNull() ? attach(domain) : null;
+  try {
+    installReader(domain, P, ga);
+  } finally {
+    if (attachedHere && !attachedHere.isNull()) detach(attachedHere);
+  }
 })();
 """
 
@@ -870,30 +1048,100 @@ def _reconcile_hand(state, sample):
         hidden.update(sorted(candidates)[:debt])
     visible = {uid: cid for uid, cid in raw.items() if uid not in hidden}
     sample["hand"] = list(visible.values())
+    sample["sampleHandUids"] = list(visible)
     state.update(raw=raw, counts=counts)
+
+
+def _track_deck_moves(state, field, spent, outgoing, gained, now):
+    """Match visible summons to a known effect and an otherwise unexplained deck loss."""
+    # All IDs here describe the player's own visible cards.
+    summoners = {10754110: (2, 5), 10864110: (1, None)}
+    field_delta = field - state.get("field", field)
+    effects = [(limit, faction) for cid, (limit, faction) in summoners.items()
+               if any(spent[cid + variant] for variant in (0, 1, 60000000, 60000001))]
+    if len(effects) == 1:
+        state["summon_effect"] = (*effects[0], now + 2000)
+        state["summon_debt"] = 0
+        state["summon_candidates"] = Counter()
+    effect = state.get("summon_effect")
+    if not effect or now > effect[2]:
+        return
+    from deck_reader import card_meta
+    limit, faction, expiry = effect
+    candidates = state["summon_candidates"]
+    for cid, count in field_delta.items():
+        meta = card_meta(cid)
+        if (meta.get("type") == 1 and meta.get("cost") in (0, 1, 2)
+                and (faction is None or meta.get("class") == faction)):
+            candidates[cid] += count
+    debt = max(0, state["summon_debt"] + outgoing - sum(gained.values()))
+    state["summon_debt"] = debt
+    count = candidates.total()
+    if 0 < count <= limit and count == debt:
+        state.setdefault("summoned", Counter()).update(candidates)
+        state["summon_candidates"] = Counter()
+        state["summon_debt"] = 0
+        state["summon_effect"] = (limit - count, faction, expiry) if count < limit else None
 
 
 def _track_deck_cards(state, sample):
     """在写快照前累计已识别的抽牌，使 UI 跳过中间帧也能得到整局记录。"""
-    from collections import Counter
     if not sample.get("handReady"):
         state.clear()
         return
     hand = Counter(sample.get("hand") or [])
     deck = sample["deck"]
+    now = sample["at"]
+    field = Counter(item["cardId"] for item in (sample.get("field") or []) if item.get("cardId"))
+    played = Counter({int(cid): n for cid, n in (sample.get("playedFromHand") or {}).items()})
+    spent = played - state.get("last_plays", played)
+    cards = sample.get("hand") or []
+    uids = sample.get("sampleHandUids", sample.get("handUids"))
+    instances = dict(zip(uids, cards)) if uids is not None and len(uids) == len(cards) and len(set(uids)) == len(cards) else None
+    previous_instances = state.get("instances")
+    changed_identity = (instances is not None and previous_instances is not None
+                        and instances != previous_instances)
     returned = Counter({int(cid): n for cid, n in sample.get("returnCounts", {}).items()})
     explicit_delta = returned - state.get("explicit_returns", Counter())
     # 牌库增长和手牌减少吻合时补记；相同卡的事件晚到时抵消这笔暂记。
     inferred = state.setdefault("inferred_returns", Counter())
+    additions = state.setdefault("additions", Counter())
+    added = 0
+    wash_redraw = Counter()
     inferred -= explicit_delta
     if "deck" in state:
         growth = deck - state["deck"] - sum(explicit_delta.values())
-        played = Counter({int(cid): n for cid, n in (sample.get("playedFromHand") or {}).items()})
-        spent = played - state.get("last_plays", Counter())
+        # The ten-copy addition is observable as a deck increase with the Fool on our field.
+        fool = 10534110
+        if growth == 10 and any(field[cid] or state["field"][cid]
+                                for cid in (fool, fool + 1, fool + 60000000, fool + 60000001)):
+            additions[fool] += 10
+            added = 10
+            growth -= added
         missing = state["hand"] - hand - spent - explicit_delta
         if growth > 0 and sum(missing.values()) == growth:
             inferred.update(missing)
-    state["last_plays"] = Counter({int(cid): n for cid, n in (sample.get("playedFromHand") or {}).items()})
+        # Confirm a coalesced Dimension Shift even when the source has no return events.
+        shift_ids = (10134310, 10134311, 70134310, 70134311,
+                     66234310, 66234311, 86234310, 86234311)
+        cast = Counter({cid: 1 for cid in shift_ids if spent[cid] and state["hand"][cid]})
+        if cast.total() == 1:
+            state["wash"] = (state["deck"], state["hand"] - cast,
+                             state["returns"], now + 3000)
+        wash = state.get("wash")
+        if wash:
+            before, shuffled, already_counted, deadline = wash
+            draw_count = min(5, before + shuffled.total())
+            if now > deadline:
+                state.pop("wash")
+            elif ((changed_identity or hand != state["hand"])
+                  and hand.total() == draw_count and deck == before + shuffled.total() - draw_count):
+                # The return event may already have been published on an intermediate frame.
+                accounted = (returned + inferred) - already_counted
+                inferred.update(shuffled - accounted)
+                wash_redraw = hand.copy()
+                state.pop("wash")
+    state["last_plays"] = played
     state["explicit_returns"] = returned.copy()
     returned += inferred
     sample["returnCounts"] = dict(returned)
@@ -902,8 +1150,22 @@ def _track_deck_cards(state, sample):
         state["drawn"] = hand.copy()
     else:
         gained = hand - state["hand"]
-        delta = state["deck"] - deck + sum(new_returns.values())
-        now = sample["at"]
+        delta = state["deck"] - deck + sum(new_returns.values()) + added
+        if changed_identity:
+            gained |= Counter(cid for uid, cid in instances.items() if previous_instances.get(uid) != cid)
+        if wash_redraw:
+            gained |= wash_redraw
+        if new_returns and (gained or hand != state["hand"]) and sum(new_returns.values()) > 1:
+            # A coalesced full-hand shuffle can redraw the same name (or UID).
+            wash_draws = hand - (state["hand"] - new_returns)
+            if wash_draws.total() == delta:
+                gained |= wash_draws
+        _track_deck_moves(state, field, spent, delta, gained, now)
+        summons = state.get("summoned", Counter())
+        new_summons = (summons - state.get("prior_summons", Counter())).total()
+        state["credit"] = max(0, state.get("credit", 0) - max(0, new_summons - max(0, delta)))
+        delta -= new_summons
+        state["prior_summons"] = summons.copy()
         if delta > 0:
             state["credit"] = delta + (state.get("credit", 0) if now <= state.get("until", 0) else 0)
             state["until"] = now + 1000
@@ -923,7 +1185,9 @@ def _track_deck_cards(state, sample):
         if hand[cid] > previous_hand[cid] or "hand" not in state:
             floor[cid] = max(floor[cid], times + hand[cid])
     sample["redrawFloor"] = dict(floor)
-    state.update(hand=hand, deck=deck, returns=returned)
+    state.update(hand=hand, deck=deck, returns=returned, field=field, instances=instances)
+    sample["deckAdditions"] = dict(additions)
+    sample["deckSummons"] = dict(state.get("summoned", {}))
     sample["observedDraws"] = dict(state["drawn"])
 
 
@@ -969,23 +1233,19 @@ def _stop_requested():
 
 def _pid_alive(pid):
     """游戏进程还活着吗（Windows）。"""
+    from readonly_reader import kernel32, process_alive
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return False
     try:
-        import ctypes
-        k32 = ctypes.windll.kernel32
-        h = k32.OpenProcess(0x1000, False, int(pid))
-        if not h:
-            return False
-        code = ctypes.c_ulong()
-        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
-        k32.CloseHandle(h)
-        return bool(ok) and code.value == 259   # STILL_ACTIVE
-    except Exception:
-        return True
+        return process_alive(handle)
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 
 
-def _external_scan_and_rebind(script, pid, vtable_hex, state):
+def _external_scan_and_rebind(script, pid, vtable_hex, state, stopping):
     """数据冻结时的自愈：用外部 ReadProcessMemory 扫描找当前 Mpo，再通知 agent 换绑。
 
     全程不注入、不扫游戏进程内内存（frida 扫会卡死游戏）。
@@ -1029,7 +1289,7 @@ def _external_scan_and_rebind(script, pid, vtable_hex, state):
                 if None not in before and None not in after and before != after:
                     changed.append(hit)
             best = changed[0] if len(changed) == 1 else None
-            if best:
+            if best and not stopping.is_set():
                 addr_hex = hex(best["addr"])
                 print("冻结自愈：找到新 Mpo %s" % addr_hex,
                       flush=True)
@@ -1041,7 +1301,6 @@ def _external_scan_and_rebind(script, pid, vtable_hex, state):
                 RO.kernel32.CloseHandle(h)
             state["busy"] = False
 
-    import threading
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -1093,7 +1352,6 @@ def _write_snapshot(data):
 
 
 def _attach_with_timeout(pid, timeout=15.0):
-    import threading
     cancel = frida.Cancellable()
     deadline = time.monotonic() + timeout
     finished = threading.Event()
@@ -1136,9 +1394,16 @@ def main():
     if os.path.basename(image).lower() in ("shadowversewb.exe", "shadowverseworldsbeyond.exe"):
         import international_reader
         return international_reader.live_read(pid)
-    if not RW._is_game_image(image) or not RW.has_game_module(pid):
-        print("目标不是已加载 GameAssembly.dll 的影之诗 PC 客户端，未连接", flush=True)
+    if not RW._is_game_image(image):
+        print("目标不是影之诗客户端：%s，未连接" % os.path.basename(image or "?"),
+              flush=True)
         return 1
+    if not RW.has_game_module(pid):
+        # 读不到模块列表（32 位/受保护进程常见），不再硬性拒绝：
+        # frida attach 成功本身就是最有力的证据，交给后续流程验证
+        mods = RW.module_names(pid, 8)
+        print("警告：读不到 %d 的模块列表（%s），尝试直接连接"
+              % (pid, "、".join(mods) if mods else "无"), flush=True)
     if frida is None:
         print("缺少 Frida，请运行修复环境.bat", flush=True)
         return 1
@@ -1157,10 +1422,23 @@ def main():
     print("attach", pid, "wait", wait, flush=True)
     session = None
     script = None
+    detached = threading.Event()
+    stopping = threading.Event()
     import readonly_reader as ro
+    from selected_game_deck import Monitor
     board_handle = ro.open_process(pid)
+    deck_monitor = None
+
+    def target_alive():
+        return ro.process_alive(board_handle) if board_handle else _pid_alive(pid)
+
     try:
+        if board_handle:
+            deck_monitor = Monitor(pid, wait_for_class=True)
         session = _attach_with_timeout(pid)
+        session.on("detached", lambda *args: detached.set())
+        if _stop_requested() or detached.is_set() or not target_alive():
+            return 0
         print("attach complete; creating reader", flush=True)
         script = session.create_script("var externalBoard = %s;\n" % json.dumps(bool(board_handle)) + JS)
         latest = {}
@@ -1169,19 +1447,44 @@ def main():
 
         observed_cards = {}
         hand_state = {}
-        callback_enabled = {"value": True}
         script_errors = []
         # 爆牌 / 洗回统计状态
         st = {"deck": None, "hand": 0, "mull": False,
               "over": 0, "ret": False, "over_cards": []}
 
         import battle_stats
+        import opponent_public
+        from international_reader import read_hand_view, read_visible_attack
         deck_at_start = None
-        deck_captured = False
+        game_deck = None
+        game_deck_view = None
+        opponent = battle_stats.OpponentObservation()
+        public_hand = opponent_public.PublicHandObservation()
+
+        def accept_game_deck(view, frame):
+            nonlocal game_deck, game_deck_view, deck_at_start
+            if not deck_monitor:
+                return False
+            identity = deck_monitor.observe_view(board_handle, view)
+            if not identity or identity[2] == 'ended':
+                return False
+            if game_deck_view != identity[:2]:
+                game_deck, game_deck_view, deck_at_start = None, identity[:2], None
+            if game_deck is not None:
+                return False
+            try:
+                game_deck = deck_monitor.take_for_opening(board_handle, identity[0], frame)
+            except (OSError, ValueError) as exc:
+                print("自动保存构筑卡组失败：", exc, flush=True)
+                return False
+            if game_deck is not None:
+                deck_at_start = battle_stats.deck_key(game_deck)
+                return True
+            return False
 
         def on_message(m, d):
-            nonlocal deck_at_start, deck_captured
-            if not callback_enabled["value"]:
+            nonlocal deck_at_start, game_deck, game_deck_view
+            if stopping.is_set() or detached.is_set():
                 return
             if m.get("type") == "error":
                 detail = m.get("stack") or m.get("description") or str(m)
@@ -1191,21 +1494,63 @@ def main():
             if m.get("type") != "send":
                 return
             p = m.get("payload") or {}
+            if "public_hand_event" in p:
+                event = p["public_hand_event"]
+                if event.get("view"):
+                    public_hand.bind(int(event["view"], 16))
+                public_hand.record(event)
+                return
+            if "deck_owner_class" in p:
+                if deck_monitor:
+                    hint = p["deck_owner_class"]
+                    deck_monitor.set_owner_class(int(hint, 16) if hint else None)
+                return
+            if "deck_presenter" in p:
+                if deck_monitor:
+                    presenter = int(p["deck_presenter"], 16)
+                    if p.get("deck_match_start"):
+                        deck_monitor.note_match(board_handle, presenter)
+                    else:
+                        deck_monitor.note_presenter(presenter)
+                return
+            if "deck_view" in p:
+                view = int(p["deck_view"], 16)
+                if game_deck is not None and game_deck_view[0] == view:
+                    return
+                if accept_game_deck(view, {}):
+                    frame = dict(latest) if latest else {"idle": True, "opening": True, "handReady": False}
+                    frame.update(at=p["at"], constructedDeck=game_deck)
+                    try:
+                        _write_snapshot(frame)
+                    except OSError as exc:
+                        print("写入对战卡组失败：", exc, flush=True)
+                return
             if p.get("deck_start"):
                 st.clear()
                 st.update(deck=None, hand=0, over=0, ret=False, mull=False)
                 observed_cards.clear()
                 hand_state.clear()
-                deck_at_start = battle_stats.active_deck()
-                deck_captured = True
+                opponent.clear()
+                public_hand.clear()
+                deck_at_start = None
+                latest.clear()
+                if deck_monitor:
+                    deck_monitor.note_opening()
+                    identity = deck_monitor.observe_view(board_handle)
+                    if not identity or identity[2] != 'mulligan':
+                        deck_monitor.view = None
+                game_deck = None
+                game_deck_view = None
                 return
             if p.get("result_sources"):
                 print("result sources:", p["result_sources"], flush=True)
                 return
             if isinstance(p.get("confirmed_win"), bool):
+                if deck_monitor:
+                    deck_monitor.finish_battle()
                 event_id = "%s/%s/%s" % (pid, p["screen"], p["at"])
                 try:
-                    st_result = battle_stats.record(p["confirmed_win"], event_id=event_id, deck=deck_at_start)
+                    st_result = battle_stats.record(p["confirmed_win"], event_id=event_id, deck=deck_at_start, opponent=opponent)
                     deck_at_start = None
                     print("result recorded:", p.get("source", "StartUI"), st_result["wins"], st_result["losses"], flush=True)
                 except Exception as exc:
@@ -1219,19 +1564,38 @@ def main():
                 return
             if p.get("need_scan"):
                 print("长时间无数据，外部扫描找对象…", flush=True)
-                _external_scan_and_rebind(script, pid, p.get("vtable"), freeze_state)
+                _external_scan_and_rebind(script, pid, p.get("vtable"), freeze_state, stopping)
                 return
             if p.get("rebound"):
                 print("已换绑 Mpo:", p["rebound"], flush=True)
             if p.get("idle"):
+                if p.get("ended"):
+                    latest.clear()
+                    public_hand.clear()
+                    opponent.clear()
+                    game_deck = None
+                    game_deck_view = None
                 observed_cards.clear()
                 hand_state.clear()
                 st.update(deck=None, over=0, ret=False, mull=False)
                 # 空闲心跳证明 agent 正常，避免 watchdog 误判读取器失联。
-                idle_key = ("idle", bool(p.get("ended")))
+                selected = None
+                if deck_monitor:
+                    selected = (deck_monitor.opening_selection() if p.get("opening")
+                                else deck_monitor.current_selection())
+                signature = (selected["name"], tuple(selected["cards"])) if selected else None
+                if p.get("opening") and game_deck is None:
+                    accept_game_deck(None, {})
+                identity = deck_monitor.observe_view(board_handle) if game_deck is not None else None
+                confirmed = game_deck if identity and identity[2] != 'ended' else None
+                idle_key = ("idle", bool(p.get("ended")), bool(p.get("opening") or confirmed), signature,
+                            battle_stats.deck_key(confirmed) if confirmed else None)
                 if write_state["key"] != idle_key or time.monotonic() - write_state["heartbeat"] >= 2.0:
                     try:
-                        _write_snapshot({"idle": True, "ended": idle_key[1], "at": p.get("at")})
+                        _write_snapshot({"idle": True, "ended": idle_key[1],
+                                         "opening": idle_key[2], "gameSelection": selected,
+                                         "constructedDeck": confirmed,
+                                         "at": p.get("at")})
                         write_state["heartbeat"] = time.monotonic()
                         write_state["key"] = idle_key
                     except Exception as e:
@@ -1253,15 +1617,25 @@ def main():
                     script.post({"type": "field_fallback", "addr": p["addr"]})
                     return
                 p.update(board)
-            import opponent_public
             public_view = p.pop("publicView", None)
-            p.update(opponent_public.read_snapshot(board_handle, int(public_view, 16))
-                     if public_view else
-                     {"opponentPublicHand": [], "opponentPublicHandReady": False})
-            # 爆牌 / 洗回统计
-            if not deck_captured:
-                deck_at_start = battle_stats.active_deck()
-                deck_captured = True
+            view_address = int(public_view, 16) if public_view else None
+            identity = deck_monitor.observe_view(board_handle, view_address) if deck_monitor else None
+            live_view = identity[0] if identity and identity[2] == "active" else None
+            if live_view:
+                p["boardAttack"] = read_visible_attack(board_handle, live_view)
+            if live_view and p.get("handSource") != "visible":
+                visible = read_hand_view(board_handle, live_view)
+                if visible is not None:
+                    p["handSource"] = "visible"
+                    p["hand"] = [card for _uid, card in visible]
+                    p["handUids"] = [uid for uid, _card in visible]
+            p.update(opponent_public.read_snapshot(board_handle, live_view, public_hand))
+            if live_view:
+                if game_deck is None or game_deck_view != identity[:2]:
+                    accept_game_deck(live_view, p)
+            if game_deck is not None:
+                p["constructedDeck"] = game_deck
+            opponent.observe(p)
             p["sampleHandUids"] = list(p.get("handUids") or [])
             _reconcile_hand(hand_state, p)
             _track_deck_cards(observed_cards, p)
@@ -1298,18 +1672,15 @@ def main():
         if script_errors:
             raise RuntimeError(script_errors[0])
         print("reader loaded", flush=True)
-        t0 = time.time()
-        while time.time() - t0 < wait:
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if detached.is_set():
+                print("游戏读取会话已断开，停止实时读取", flush=True)
+                break
             if script_errors:
                 raise RuntimeError(script_errors[0])
             if _stop_requested():
-                # 直接退出：script.unload() 在 agent 卡住时会挂死，
-                # 导致进程占着单实例锁、不再写文件（数据冻结 + 新进程起不来）。
                 print("收到停止请求，退出", flush=True)
-                try:
-                    os._exit(0)
-                except Exception:
-                    pass
                 break
             # 控制台退出后自己收尸，别留孤儿 Frida 进程
             try:
@@ -1320,44 +1691,43 @@ def main():
             except Exception:
                 pass
             try:
-                if not _pid_alive(pid):
+                if not target_alive():
                     print("游戏进程已退出，停止实时读取", flush=True)
                     break
             except Exception:
                 pass
-            time.sleep(1)
+            detached.wait(.25)
     except Exception as e:
         print("实时读取失败：%s" % e, flush=True)
         return 1
     finally:
-        # 先屏蔽消息回调；目标进程已退出时不再向它发 unload/detach 请求。
-        try:
-            if "callback_enabled" in locals():
-                callback_enabled["value"] = False
-        except Exception:
-            pass
-        alive = _pid_alive(pid)
-        if alive:
-            import threading
+        stopping.set()
+        if deck_monitor is not None:
+            deck_monitor.stop()
+        cleanup_timed_out = False
+        if session and not detached.is_set() and target_alive():
             def cleanup_session():
-                for operation in (lambda: script.exports_sync.stop() if script else None,
-                                  lambda: script.unload() if script else None,
-                                  lambda: session.detach() if session else None):
+                if script and not detached.is_set() and target_alive():
                     try:
-                        operation()
+                        script.exports_sync.stop()
                     except Exception:
                         pass
+                if not detached.is_set() and target_alive():
+                    try:
+                        session.detach()
+                    except Exception as exc:
+                        print("读取器断开会话失败：%s" % exc, flush=True)
             cleanup_thread = threading.Thread(target=cleanup_session, daemon=True)
             cleanup_thread.start()
             cleanup_thread.join(timeout=2)
-            if cleanup_thread.is_alive():
-                print("读取器清理超时，结束读取器进程以释放单实例锁", flush=True)
-                os._exit(1)
-        else:
-            print("目标游戏已退出，跳过 Frida 卸载请求", flush=True)
+            cleanup_timed_out = cleanup_thread.is_alive()
         if board_handle:
             ro.kernel32.CloseHandle(board_handle)
         clear_stop()
+        if cleanup_timed_out:
+            print("读取器清理超时，结束读取器进程以释放单实例锁", flush=True)
+            _clear_lock()
+            os._exit(1)
     return 0
 
 

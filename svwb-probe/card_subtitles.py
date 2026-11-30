@@ -4,6 +4,7 @@ from pathlib import Path
 import csv
 import json
 import queue
+import re
 import time
 import tkinter as tk
 
@@ -20,7 +21,7 @@ DEFAULT_OPTIONS = dict(
     ja_family="Yu Gothic UI", ja_size=15, ja_color="#e1e5eb",
     ja_bold=False, ja_italic=False,
     stroke_color="#080a0d", stroke_width=1,
-    x=None, y=None, enabled=True, locked=False,
+    anchor_x=None, anchor_y=None, enabled=True, locked=True,
 )
 
 
@@ -114,6 +115,10 @@ def wwise_id(name):
     return value
 
 
+# Keep closing quotes and ellipses when formatting Chinese captions.
+_ZH_FINAL_PERIOD = re.compile(r'''(?:。+|(?<![.·…])\.(?!\.))(?=["'”’」』】）》〉）)\]\s]*$)''')
+
+
 def marker_key(value):
     value = str(value or "").replace("\\", "/").rsplit("/", 1)[-1]
     return value.rsplit(".", 1)[0].lower()
@@ -130,6 +135,7 @@ class Catalog:
         self.path, self.events_path = Path(path), Path(events)
         self.by_file, self.by_event, self.allowed = {}, {}, set()
         self.stamp = None
+        self.error = None
         self.reload()
 
     @property
@@ -153,6 +159,7 @@ class Catalog:
             by_file, by_event = {}, {}
             for row in rows:
                 zh, ja = str(row.get("zh") or "").strip(), str(row.get("ja") or "").strip()
+                zh = _ZH_FINAL_PERIOD.sub("", zh)
                 if not zh or not ja:
                     continue
                 event = str(row.get("event") or "").strip()
@@ -170,9 +177,12 @@ class Catalog:
             self.by_file = {key: value for key, value in by_file.items() if value is not None}
             self.by_event = {key: value for key, value in by_event.items() if value is not None}
             self.allowed, self.stamp = allowed, stamp
-        except (OSError, ValueError, TypeError, KeyError):
+            self.error = None if self.ready else "没有可用的双语台词"
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             # Never leave old translations active after a broken replacement.
             self.by_file, self.by_event, self.allowed = {}, {}, set()
+            self.stamp = None
+            self.error = str(exc)
 
     def match(self, voice):
         if not voice or voice.get("actual") is not True:
@@ -186,6 +196,17 @@ class Catalog:
 
 def default_position(screen_width, screen_height, width, height):
     return max(0, (screen_width - width) // 2), max(0, round(screen_height * .75 - height / 2))
+
+
+def caption_position(options, screen_width, screen_height, width, height):
+    default = default_position(screen_width, screen_height, width, height)
+    anchor_x, anchor_y = options.get("anchor_x"), options.get("anchor_y")
+    if (not isinstance(anchor_x, (int, float)) or not isinstance(anchor_y, (int, float))
+            or not (0 <= anchor_x <= 1 and 0 <= anchor_y <= 1)):
+        return default
+    x = round(anchor_x * screen_width - width / 2)
+    y = round(anchor_y * screen_height - height / 2)
+    return max(0, min(screen_width - width, x)), max(0, min(screen_height - height, y))
 
 
 class SubtitleWindow:
@@ -240,7 +261,8 @@ class SubtitleWindow:
             widget.bind("<B1-Motion>", self._drag_move)
             widget.bind("<ButtonRelease-1>", self._drag_end)
         from subtitle_overlay import Overlay
-        self.overlay = Overlay(self._native_drag_start, self._native_drag_end, self.hide)
+        self.overlay = Overlay(self._native_drag_start, self._native_drag_end, self.hide,
+                               taskbar=False)
         self.queue = queue.Queue(maxsize=64)
         self.worker = None
         self.start_worker = start_worker
@@ -248,9 +270,11 @@ class SubtitleWindow:
         self.place_id = None
         self.minimum_visible_until = 0.0
         self.closed, self.last_reload = False, 0
+        self.startup_error = self.render_error = None
         import stream_settings
-        stream_settings.watch(self.root, self._stream_mode)
+        stream_settings.watch(self.root, self._stream_mode, composite_only=True)
         self.poll_id = master.after(50, self._poll)
+        self.root.bind("<Destroy>", self._on_destroy, add="+")
 
     def apply_options(self, options=None):
         """样式变更后立即生效（字体 / 字色 / 字号 / 粗斜体 / 描边）。
@@ -281,19 +305,8 @@ class SubtitleWindow:
             pass
 
     def _stream_mode(self, enabled):
-        """Keep the native per-pixel-alpha caption transparent in both modes.
-
-        The hidden Tk host only measures text; OBS should capture the native
-        caption window, whose stable title and APPWINDOW style stay unchanged.
-        """
-        previous = getattr(self, "_stream_enabled", False)
+        """Reserve the fixed transparent canvas for the OBS composition source."""
         self._stream_enabled = bool(enabled)
-        if enabled and not previous:
-            self.apply_options({"enabled": True})
-            self.settings.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.settings.with_suffix(".tmp")
-            temporary.write_text(json.dumps(self.options, ensure_ascii=False), encoding="utf8")
-            temporary.replace(self.settings)
         self.overlay.set_capture_mode(enabled)
         if not self.overlay.visible:
             self.hide()
@@ -337,6 +350,8 @@ class SubtitleWindow:
         return width, height
 
     def _show_native(self, blank=False):
+        if self.overlay.dragging:
+            return
         from PIL import Image
         live = bool(getattr(self, "_stream_enabled", False))
         if blank:
@@ -366,20 +381,35 @@ class SubtitleWindow:
         self.overlay.raise_window()
 
     def _native_drag_start(self):
+        if self.closed:
+            return
         self.drag = True
         if self.timer:
             self.master.after_cancel(self.timer)
             self.timer = None
 
     def _native_drag_end(self, x, y):
+        if self.closed:
+            return
         self.drag = None
-        self.options.update(x=x, y=y)
-        self.root.geometry("%+d%+d" % (x, y))
-        self.settings.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.settings.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.options), encoding="utf8")
-        temporary.replace(self.settings)
+        rect = self.overlay.rectangle()
+        if rect:
+            self._save_placement(x, y, rect[2], rect[3])
         self.timer = self.master.after(3000, self.hide)
+
+    def _save_placement(self, x, y, width, height):
+        sw, sh = self.master.winfo_screenwidth(), self.master.winfo_screenheight()
+        self.options.update(anchor_x=max(0, min(1, (x + width / 2) / sw)),
+                            anchor_y=max(0, min(1, (y + height / 2) / sh)))
+        self.options.pop("x", None)
+        self.options.pop("y", None)
+        try:
+            self.settings.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.settings.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.options), encoding="utf8")
+            temporary.replace(self.settings)
+        except OSError as exc:
+            print("字幕位置保存失败：%s" % exc, flush=True)
 
     def _place(self, width=None, height=None):
         if self.closed:
@@ -388,13 +418,7 @@ class SubtitleWindow:
         if width is None or height is None:
             width, height = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
         sw, sh = self.master.winfo_screenwidth(), self.master.winfo_screenheight()
-        default_x, default_y = default_position(sw, sh, width, height)
-        x = self.options.get("x")
-        y = self.options.get("y")
-        x, y = default_x if x is None else int(x), default_y if y is None else int(y)
-        if x < 0 or y < 0 or x + width > sw or y + height > sh:
-            x, y = default_x, default_y
-        x, y = max(0, min(sw - width, x)), max(0, min(sh - height, y))
+        x, y = caption_position(self.options, sw, sh, width, height)
         self.placement = (x, y)
         self.root.geometry("%dx%d%+d%+d" % (width, height, x, y))
 
@@ -420,6 +444,9 @@ class SubtitleWindow:
         if self.closed:
             return
         self.poll_id = self.master.after(50, self._poll)
+        self.overlay.drain_events()
+        if self.closed:
+            return
         if not self.options.get("enabled", True):
             self._discard_queue()
             return
@@ -434,16 +461,20 @@ class SubtitleWindow:
         if time.monotonic() - self.last_reload > 1:
             self.last_reload = time.monotonic()
             self.catalog.reload()
+            error = getattr(self.catalog, "error", None)
             if self.start_worker and self.catalog.ready and self.worker is None:
-                from voice_memory import VoiceWorker
-                worker = VoiceWorker(self.queue, self.catalog)
                 try:
+                    from voice_memory import VoiceWorker
+                    worker = VoiceWorker(self.queue, self.catalog)
                     worker.start()
-                except RuntimeError as exc:
-                    from voice_memory import report_status
-                    report_status("error", error=repr(exc))
+                except (ImportError, OSError, RuntimeError) as exc:
+                    error = repr(exc)
                 else:
                     self.worker = worker
+                    print("卡牌字幕语音监听已启动", flush=True)
+            if error and error != self.startup_error:
+                print("卡牌字幕无法开始监听：%s" % error, flush=True)
+            self.startup_error = error
             if not self.catalog.ready:
                 self.hide()
         while not self.queue.empty():
@@ -463,7 +494,16 @@ class SubtitleWindow:
                 continue
             caption = self.catalog.match(voice)
             if caption:
-                self.show(caption, token, voice.get("duration", 5))
+                try:
+                    self.show(caption, token, voice.get("duration", 5))
+                except (ImportError, OSError, ValueError, tk.TclError) as exc:
+                    error = repr(exc)
+                    if error != self.render_error:
+                        print("卡牌字幕绘制失败：%s" % error, flush=True)
+                    self.render_error = error
+                    self.last_token = token
+                else:
+                    self.render_error = None
             else:
                 self.last_token = token
                 self.hide()
@@ -486,14 +526,15 @@ class SubtitleWindow:
         if self.options.get("locked") or not self.drag:
             return
         self.drag = None
-        self.options.update(x=self.root.winfo_x(), y=self.root.winfo_y())
-        self.settings.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.settings.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.options), encoding="utf8")
-        temporary.replace(self.settings)
+        self._save_placement(self.root.winfo_x(), self.root.winfo_y(),
+                             self.root.winfo_width(), self.root.winfo_height())
         self.timer = self.master.after(3000, self.hide)
 
-    def close(self):
+    def _on_destroy(self, event):
+        if event.widget is self.root:
+            self.close(destroy_window=False)
+
+    def close(self, destroy_window=True):
         if self.closed:
             return
         self.closed = True
@@ -508,7 +549,8 @@ class SubtitleWindow:
         try:
             self.overlay.close()
         finally:
-            try:
-                self.root.destroy()
-            except tk.TclError:
-                pass
+            if destroy_window:
+                try:
+                    self.root.destroy()
+                except tk.TclError:
+                    pass

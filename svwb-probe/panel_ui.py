@@ -23,6 +23,7 @@
 """
 import ctypes
 import ctypes.wintypes
+from collections import Counter
 import json
 import os
 import sys
@@ -329,8 +330,7 @@ class Panel:
     def __init__(self, root):
         self.root = root
         self.last_sig = None
-        self._page_cleared = False   # ↻ 手动重置后为 True，直到有新数据
-        self._reset_sig = None       # 点 ↻ 那一刻的数据指纹（用来判断"有没有新战绩"）
+        self._reset_boundary = self._load_reset_boundary()
         self._last_good = None       # 上次成功解析的 history.json（解析失败时兜底）
         self.locked = False
         self._hover_lock = False     # 锁定时鼠标是否停在锁按钮上（临时取消穿透）
@@ -436,11 +436,9 @@ class Panel:
             padx=3, font=self.f_s, activebackground=BG, cursor="hand2")
         self.lock_btn.pack(side="right")
 
-        # 刷新按钮：放在**标题旁边**（用户要求）。
-        # 面板本身 3 秒轮询一次 history.json，但判定器/文件异常时可能停在旧内容，
-        # 这个按钮强制重读并重绘。
+        # 手动重置当前面板，后续结算继续自动显示。
         self.refresh_btn = tk.Button(
-            self.ctrl, text="↻", command=self.force_refresh, bg=BG,
+            self.ctrl, text="重置", command=self.force_refresh, bg=BG,
             fg=blend(GOLD2, self._text_alpha), relief="flat", bd=0,
             padx=4, font=self.f_s, activebackground=BG, cursor="hand2")
         self.refresh_btn.pack(side="right", padx=(0, 2))
@@ -457,7 +455,8 @@ class Panel:
                              fg=blend(GOLD2, self._text_alpha), anchor="w",
                              font=self.f_s, wraplength=WIN_W - 22, justify="left")
         self.info.pack(fill="x", padx=6, pady=(1, 0))
-        self.rule = tk.Frame(self.pad, bg=blend(RULE, self._text_alpha), height=1)
+        from ui_theme import divider, polish
+        self.rule = divider(self.pad)
         self.rule.pack(fill="x", padx=4, pady=(3, 2))
 
         wrap = tk.Frame(self.pad, bg=BG)
@@ -480,6 +479,7 @@ class Panel:
 
         # 拖动：递归绑到所有子控件（Button / Scrollbar 除外），
         # 否则点到 canvas / body / Label 都不会触发拖动。
+        polish(self.pad)
         self._bind_drag_tree(self.frame)
         self.title.bind("<Double-Button-1>", self._toggle_lock)
 
@@ -488,6 +488,8 @@ class Panel:
         self._apply_style()
         root.update_idletasks()
         root.geometry(f"{WIN_W}x{WIN_H}+{x}+{y}")
+        from ui_theme import watch_console_theme
+        watch_console_theme(root)
         root.after(3000, self._tick)
         root.after(500, self._poll_settings)
         root.after(120, self._poll_cursor)
@@ -546,7 +548,6 @@ class Panel:
             self.title.config(fg=blend(GOLD, t))
             self.lock_btn.config(fg=blend(GOLD2, t))
             self.info.config(fg=blend(GOLD2, t))
-            self.rule.config(bg=blend(RULE, t))
             self._apply_note_state()
         except Exception:
             pass
@@ -1004,33 +1005,55 @@ class Panel:
             pass
 
     def force_refresh(self):
-        """
-        标题旁的 ↻ = **手动重置这个页面**（不是刷新数据）。
+        """Hide the current rows. An in-progress game can still settle later."""
+        for pair in self._note_pairs:
+            self._save_game_notes(*pair, quiet=True)
+        data = self._load()
+        prior_games = Counter(self._game_reset_key(game) for game in (data.get("games") or [])
+                              if isinstance(game, dict))
+        self._reset_boundary = data.get("session"), len(data.get("records") or []), prior_games
+        self._save_reset_boundary()
+        self._show_reset_empty()
 
-        点一下把已显示的战绩清空、显示「已重置」；
-        之后插件写入新战绩时，3 秒轮询会自动把新内容读出来显示。
+    def _show_reset_empty(self):
+        self.last_sig = None
+        for widget in self.body.winfo_children():
+            widget.destroy()
+        self._note_entries = []
+        self._note_pairs = []
+        self.canvas.yview_moveto(0)
+        self.info.config(text="已重置 · 等待新战绩")
 
-        记下重置那一刻的数据指纹：只有**指纹变了**（真有新战绩）才恢复显示，
-        否则点击前刚写进来的那条会立刻又冒出来，变成"点了没重置"。
-        """
-        self._page_cleared = True
+    @staticmethod
+    def _game_reset_key(game):
+        return game.get("t"), game.get("hp") is not None
+
+    @staticmethod
+    def _load_reset_boundary():
         try:
-            self._reset_sig = self._sig_of(self._load())
-        except Exception:
-            self._reset_sig = None
+            with open(HIST + ".panel-reset.json", encoding="utf-8") as stream:
+                data = json.load(stream)
+            records = data["records"]
+            if type(records) is not int or records < 0:
+                return None
+            keys = Counter({(at, settled): count for at, settled, count in data["games"]
+                            if type(count) is int and count > 0})
+            return data["session"], records, keys
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _save_reset_boundary(self):
+        session, records, games = self._reset_boundary
+        path = HIST + ".panel-reset.json"
+        temp = path + ".tmp"
         try:
-            for w in self.body.winfo_children():
-                w.destroy()
-            self._note_entries = []
-            self._note_pairs = []
-            self.canvas.yview_moveto(0)
-            self.info.config(text="已重置 · 等待新战绩")
-        except Exception:
-            pass
-        try:
-            print("战绩面板：已手动重置页面")
-        except Exception:
-            pass
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(temp, "w", encoding="utf-8") as stream:
+                json.dump({"session": session, "records": records,
+                           "games": [(*key, count) for key, count in games.items()]}, stream)
+            os.replace(temp, path)
+        except OSError as exc:
+            print(f"无法保存战绩重置位置：{exc}", flush=True)
 
     @staticmethod
     def _sig_of(d):
@@ -1059,21 +1082,36 @@ class Panel:
         新增一局、或者名次/备注被补写时都要重绘，否则面板会停在旧内容。
         """
         d = self._load()
-        sig = self._sig_of(d)
-        if sig == self.last_sig:
-            return
-        self.last_sig = sig
-        # 用户手动重置过页面：等**新数据**到了再自动显示
-        if getattr(self, "_page_cleared", False):
-            if sig == getattr(self, "_reset_sig", None):
-                return
-            self._page_cleared = False
-
-        recs = [r for r in (d.get("records") or []) if isinstance(r, dict)]
+        raw_records = d.get("records") or []
         raw_games = d.get("games") if isinstance(d.get("games"), list) else []
         # 保留原始下标：备注写回 history.json 用的就是它，过滤坏数据不能丢
         games_idx = [(i, g) for i, g in enumerate(raw_games) if isinstance(g, dict)]
+        if self._reset_boundary is not None:
+            session, record_count, prior_games = self._reset_boundary
+            if d.get("session") == session and len(raw_records) >= record_count:
+                remaining = prior_games.copy()
+                new_games = []
+                for index, game in games_idx:
+                    key = self._game_reset_key(game)
+                    if remaining[key]:
+                        remaining[key] -= 1
+                    else:
+                        new_games.append((index, game))
+                games_idx = new_games
+                raw_records = raw_records[record_count:]
+                if not games_idx and not raw_records:
+                    if self.info.cget("text") != "已重置 · 等待新战绩":
+                        self._show_reset_empty()
+                    return
+            else:
+                self._reset_boundary = None
+        recs = [r for r in raw_records if isinstance(r, dict)]
         games_all = [g for _, g in games_idx]
+        sig = (self._sig_of({**d, "records": recs, "games": games_all}),
+               tuple(index for index, _ in games_idx))
+        if sig == self.last_sig:
+            return
+        self.last_sig = sig
 
         # 用户要的是**结算战绩**：血量归零/拿第一时的名次。优先展示 games
         try:
@@ -1118,8 +1156,7 @@ class Panel:
         self._note_pairs = []
         try:
             if games_idx:
-                for i, g in games_idx:
-                    no = i + 1
+                for no, (i, g) in enumerate(games_idx, 1):
                     try:
                         self._game_row(no, i, g)
                     except Exception as e:
@@ -1350,6 +1387,7 @@ def main():
     except Exception:
         pass
     root = tk.Tk()
+    ui_dpi.configure_tk(root)
     try:
         import ui_icon
         ui_icon.set_window_icon(root)

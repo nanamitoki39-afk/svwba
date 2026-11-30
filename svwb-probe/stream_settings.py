@@ -4,9 +4,15 @@ import json
 from pathlib import Path
 
 FILE = Path(__file__).resolve().parent.parent / "dsh-shadowverse-huanjing/shots/live/overlay-settings.json"
+DISPLAY = "display"
+COMPOSITE = "composite"
 
 
-def watch(root, change):
+def capture_mode(settings):
+    return COMPOSITE if settings.get("streamCapture") == COMPOSITE else DISPLAY
+
+
+def watch(root, change, *, composite_only=False):
     previous = None
     timer = None
     closed = False
@@ -15,10 +21,13 @@ def watch(root, change):
         if closed:
             return
         try:
-            enabled = bool(json.loads(FILE.read_text(encoding="utf-8-sig")).get("liveMode"))
+            settings = json.loads(FILE.read_text(encoding="utf-8-sig"))
+            enabled = bool(settings.get("liveMode"))
+            if composite_only:
+                enabled = enabled and capture_mode(settings) == COMPOSITE
         except FileNotFoundError:
             enabled = False
-        except (ValueError, OSError):
+        except (AttributeError, ValueError, OSError):
             enabled = previous
         try:
             if enabled is not None and enabled != previous:

@@ -145,6 +145,9 @@ class ReaderSupervisor:
         self.gate = threading.Lock()
         self.started = {}
         self.game_pid = None
+        self._reader_launch_at = 0.0
+        self._last_heartbeat = None
+        self._last_game_scan = None
         self.last_message = None
 
     def message(self, text):
@@ -175,23 +178,52 @@ class ReaderSupervisor:
         import shadow_warchess_reader as game
         logs = self.here / "logs"
         logs.mkdir(exist_ok=True)
-        pid, image = game.find_game_pid(self.game_pid)
         cur = self.procs.get("frida")
         running = cur is not None and cur.poll() is None
-        locked = singleton.frida_running()
         try:
-            fresh = time.time() - (logs / "deck_live.json").stat().st_mtime < 8
+            stamp = (logs / "deck_live.json").stat().st_mtime
         except OSError:
-            fresh = False
+            stamp = 0.0
+        age = time.time() - stamp
+        now = time.monotonic()
+        # A healthy owned reader already checks its game. Coalesce process
+        # discovery until a heartbeat goes stale or the periodic scan is due.
+        if (running and self.game_pid and self._reader_launch_at > 0
+                and stamp >= self._reader_launch_at and 0 <= age < 5
+                and self._last_game_scan is not None and now - self._last_game_scan < 18):
+            self._last_heartbeat = cur.pid
+            return
+        pid, image = game.find_game_pid(self.game_pid)
+        self._last_game_scan = now
+        locked = singleton.frida_running()
+        # Save discovery evidence even when no reader can be launched.
+        details = list(getattr(game, "_DIAG", ()))[:64]
+        discovery = dict(pid=pid, image=image, details=details)
+        key = json.dumps(discovery, ensure_ascii=False, sort_keys=True)
+        if (key != getattr(self, "_discovery_key", None)
+                or now - getattr(self, "_discovery_saved", 0) >= 30):
+            try:
+                target = logs / "game-discovery.json"
+                temp = target.with_suffix(".tmp")
+                temp.write_text(json.dumps(dict(at=time.time(), **discovery),
+                                          ensure_ascii=False), encoding="utf8")
+                os.replace(temp, target)
+                self._discovery_key, self._discovery_saved = key, now
+            except OSError:
+                pass  # Diagnostic I/O failure must not stop the reader.
         switching = bool(pid and self.game_pid and pid != self.game_pid)
         if running or locked:
-            if fresh and not switching:
-                return
+            if not switching:
+                if running and stamp and stamp >= self._reader_launch_at:
+                    self._last_heartbeat = cur.pid
+                if age < 8 or (running and self._last_heartbeat == cur.pid and age < 15):
+                    return
             owner = cur if running else adopt_reader(self.here)
-            # Snapshot silence during attach/script loading is not a deadlock.
-            if owner is not None:
+            # Give first-time loading extra time, but do not use startup grace
+            # once this reader has already produced a snapshot.
+            if owner is not None and not switching and self._last_heartbeat != owner.pid:
                 seen = self.started.setdefault(owner.pid, time.monotonic())
-                if not switching and time.monotonic() - seen < 90:
+                if time.monotonic() - seen < 90:
                     return
             stop = logs / "_frida.stop"
             stop.write_text("1", encoding="ascii")
@@ -214,7 +246,8 @@ class ReaderSupervisor:
         elif cur is not None:
             self.procs.pop("frida", None)
         if not pid:
-            self.message("记牌器：未找到已加载 GameAssembly.dll 的影之诗 PC 客户端；MuMu 模拟器宿主不能直接读取")
+            self.message("记牌器：" + (details[0] if details else
+                         "未发现可连接的影之诗 PC 客户端；等待客户端启动或加载，详情见诊断包"))
             return
         international = Path(image).name.lower() in ("shadowversewb.exe", "shadowverseworldsbeyond.exe")
         if not international and importlib.util.find_spec("frida") is None:
@@ -226,11 +259,18 @@ class ReaderSupervisor:
         (logs / "_frida.stop").unlink(missing_ok=True)
         script = "international_reader.py" if international else "frida_live.py"
         arguments = ["--pid", str(pid)] if international else [str(pid), "7200"]
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+            python = python.with_name("python.exe")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
         with (logs / "frida_live.log").open("a", encoding="utf8") as output:
-            child = subprocess.Popen([sys.executable, "-u", str(self.here / script)] + arguments,
+            launch_at = time.time()
+            child = subprocess.Popen([str(python), "-u", str(self.here / script)] + arguments,
                                      stdout=output, stderr=subprocess.STDOUT, cwd=str(self.here),
-                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                     env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.procs["frida"] = child
-        self.started[child.pid], self.game_pid = time.monotonic(), pid
+        self.started = {child.pid: time.monotonic()}
+        self.game_pid = pid
+        self._reader_launch_at, self._last_heartbeat = launch_at, None
         self.message("记牌器：选择连接目标 %s（pid %s，%s）" %
                      ("Steam 国际服" if international else "国服高清 PC 客户端", pid, image))

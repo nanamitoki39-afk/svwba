@@ -104,26 +104,10 @@ def enable_dpi_awareness():
     返回缩放系数：窗口/坐标都要乘它，保持和以前一样的观感大小。
     """
     global _SCALE
-    import os as _os
-    if _os.environ.get("SVWB_NO_DPI") == "1":
-        _SCALE = 1.0
-        return _SCALE
-    try:
-        import ctypes
-        try:
-            # 2 = per-monitor DPI aware（Win8.1+）
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except Exception:
-            ctypes.windll.user32.SetProcessDPIAware()
-        try:
-            _SCALE = float(ctypes.windll.user32.GetDpiForSystem()) / 96.0
-        except Exception:
-            _SCALE = 1.0
-    except Exception:
-        _SCALE = 1.0
-    if not (1.0 <= _SCALE <= 3.0):
-        _SCALE = 1.0
+    import ui_dpi
+    _SCALE = ui_dpi.enable()
     return _SCALE
+
 BALL_SIZE = 56                   # 悬浮球尺寸（逻辑像素）
 BALL_CHROMA = "#010203"          # 悬浮球的抠色键（球外的方角透明掉）
 POLL_SEC = 0.25                  # 默认轮询间隔（用户要求"1 秒内看到变化"→ 250ms）
@@ -641,6 +625,8 @@ class LeaderPanel:
             pass
         self._log("启动 file=%s size=%dx%d start=(%d,%d) follow=%s"
                   % (self.path, self.w, self.h, x, y, self.follow))
+        from ui_theme import watch_console_theme
+        watch_console_theme(self.root)
         self._tick()
 
     def _cancel_tick(self):
@@ -827,7 +813,8 @@ class LeaderPanel:
         self.close_btn.bind("<Button-1>", lambda _e: self._enter_ball())
         self.head = head
 
-        self.rule = tk.Frame(self.outer, bg=RULE, height=1)
+        from ui_theme import divider, polish
+        self.rule = divider(self.outer)
         self.rule.pack(fill="x", padx=6, pady=(3, 2))
 
         self.body = tk.Frame(self.outer, bg=BG)
@@ -838,6 +825,7 @@ class LeaderPanel:
         self.foot.pack(fill="x", padx=8, pady=(0, 3))
 
 
+        polish(self.outer)
         self._bind_drag(self.outer)
         root.bind("<Escape>", self._on_escape)
 
@@ -1090,16 +1078,6 @@ class LeaderPanel:
 
     # ---------- 显隐 ----------
     # ---------- 悬浮球 ----------
-    @staticmethod
-    def _mix(c1, c2, t):
-        """两个 #rrggbb 之间插值（t=0 → c1）"""
-        def _rgb(h):
-            h = h.lstrip("#")
-            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-        a, b = _rgb(c1), _rgb(c2)
-        return "#%02x%02x%02x" % tuple(int(round(a[i] + (b[i] - a[i]) * t))
-                                       for i in range(3))
-
     def _ball_hover(self, on):
         if getattr(self, "_ball_on", None) == on:
             return
@@ -1117,34 +1095,8 @@ class LeaderPanel:
             r = self.ball_px
             cx = cy = r / 2.0
             hover = bool(getattr(self, "_ball_on", False))
-            pad = 2.0
-            # ① 外发光（两圈很淡的光晕）
-            for k, col in ((1.0, "#20283a"), (0.7, "#2a3448")):
-                rad = (cx - pad) * k
-                c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
-                              outline=col, width=1)
-            # ② 径向渐变底（同心圆近似）
-            rings = 18
-            for i in range(rings, 0, -1):
-                t = i / float(rings)
-                col = self._mix("#303c52", "#0b0f16", t)
-                rad = (cx - pad - 1.0) * t
-                c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
-                              outline="", fill=col)
-            # ③ 左上柔光（很淡，别糊成一坨）
-            g = 1.0 if hover else 0.6
-            hl = cx * 0.52
-            c.create_oval(cx - hl, cy - hl * 1.10, cx + hl * 0.30, cy + hl * 0.05,
-                          outline="", fill=self._mix("#303c52", "#4f6288", 0.07 * g))
-            # ④ 金色圆环：整圈 + 上方亮弧
-            c.create_oval(pad, pad, r - pad, r - pad,
-                          outline="#e6c377" if hover else "#cfae66", width=2)
-            c.create_arc(pad + 0.5, pad + 0.5, r - pad - 0.5, r - pad - 0.5,
-                         start=35, extent=110, style="arc",
-                         outline="#fff0c0" if hover else "#f4dfa4", width=1.6)
-            # ⑤ 内圈暗线，让边缘更立体
-            c.create_oval(pad + 2.6, pad + 2.6, r - pad - 2.6, r - pad - 2.6,
-                          outline="#0a0d13", width=1)
+            from ui_theme import draw_orb
+            draw_orb(c, r, hover)
             # ⑥ 球心：数字 + 单位
             n = int(getattr(self, "_ball_badge", 0) or 0)
             if n > 0:
@@ -1339,7 +1291,7 @@ class LeaderPanel:
         """标题 + 分隔线 + 页脚占掉的高度（逻辑像素），用来算能放几行"""
         try:
             return (self.f_title.metrics("linespace") + 4
-                    + 1 + 3 + 2          # 分隔线上下留白
+                    + self.rule.winfo_reqheight() + 3 + 2  # 分隔线上下留白
                     + self.f_src.metrics("linespace") + 3 + 2)
         except tk.TclError:
             return 48
@@ -1580,19 +1532,6 @@ class LeaderPanel:
             top.geometry("%dx%d+%d+%d" % (w, h, x, y))
         except tk.TclError:
             pass
-
-    def _refresh_detail(self):
-        """主面板内容更新时，详情窗若开着就原地刷新（不关窗、不抢焦点）"""
-        if not self._detail_is_open():
-            return
-        try:
-            if self._detail_head_count is not None:
-                self._detail_head_count.config(text=self._detail_count_text())
-            self._populate_detail(self._detail_inner)
-            self._detail.update_idletasks()
-            self._layout_detail(keep_pos=True)
-        except Exception as e:
-            self._log("详情窗刷新失败（已忽略）：%s" % e)
 
     def _grouped(self):
         """
@@ -2381,6 +2320,8 @@ def main(argv=None):
         pass
     try:
         root = tk.Tk()
+        import ui_dpi
+        ui_dpi.configure_tk(root)
         try:
             import ui_icon
             ui_icon.set_window_icon(root)

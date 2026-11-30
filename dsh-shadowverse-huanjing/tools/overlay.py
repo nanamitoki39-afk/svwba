@@ -84,8 +84,8 @@ FONT_MIN, FONT_MAX = 9, 24
 # 设置窗里**可交互的控件**（滑块 / 按钮 / 开关）在深色底上太暗会看不清，
 # 统一比底板亮一档；滑块（tk.Scale 的 bg 就是滑块本体）用金色系，
 # 与「香槟金 + 象牙白」的整体风格一致。只调颜色，不改布局。
-SET_BG = "#1b2130"          # 设置窗底板（沿用原色）
-SET_BG2 = "#242e42"         # 输入框 / 次级底（比底板亮一档）
+SET_BG = "#12161d"          # 设置窗底板（沿用原色）
+SET_BG2 = "#171c25"         # 输入框 / 次级底（比底板亮一档）
 SET_FG = BODY_FG            # 控件正文：象牙白
 SET_MUTED = "#aebbd0"       # 次要说明文字（原 #8b98ad 太暗）
 SET_TROUGH = "#5a6d8f"      # 滑槽：比底板明显亮一档（最容易看不清的就是它）
@@ -319,8 +319,9 @@ class Overlay:
         self.title.pack(side="left")
 
         # 极细金色分隔线：撑出排版层次
-        self.rule = tk.Frame(self.pad, bg=RULE_FG, height=1)
-        self.rule.pack(fill="x", pady=(6, 6))
+        from ui_theme import divider
+        self.rule = divider(self.pad)
+        self.rule.pack(fill="x", pady=(3, 4))
 
         # 用户要求：胜率与掉血概率**居中显示**
         self.line = tk.Label(self.pad, text="", bg=PANEL_BG, fg=BODY_FG,
@@ -349,6 +350,11 @@ class Overlay:
         self._refresh_look()
         self._register_hotkey()
         self._last_mtime = 0
+        try:
+            from ui_theme import watch_console_theme
+            self.console_colors = watch_console_theme(self.root)
+        except ImportError:
+            self.console_colors = {}
         self._tick()
 
     def apply_settings(self, s):
@@ -491,7 +497,9 @@ class Overlay:
                 self.locked = False
                 self._apply_style()
                 self._refresh_look()
-            SettingsWindow(self)
+            from ui_theme import focus_dialog
+            if focus_dialog(self.root, "影之幻境 · 悬浮层设置") is None:
+                SettingsWindow(self)
         except Exception as e:
             print(f"（打开设置失败：{e}）")
         return "break"
@@ -682,9 +690,9 @@ class Overlay:
                         txt = "读取中……正在读双方阵容"
                 else:
                     txt = "快来一场紧张刺激的影之幻境喵"
-                self.line.config(text=txt, fg="#e3c98c", font=self._font(size, True))
-                self.detail.config(text="", fg=DETAIL_FG)
-                self.note.config(text="", fg=PANEL_BG)
+                self.line.config(text=txt, fg=self.console_colors.get("#e3c98c", "#e3c98c"), font=self._font(size, True))
+                self.detail.config(text="", fg=self.console_colors.get(DETAIL_FG, DETAIL_FG))
+                self.note.config(text="", fg=self.console_colors.get(PANEL_BG, PANEL_BG))
                 self._rendered_once = True
                 self._last_render = ("none", phase, win, data.get("loss"), data.get("draw"))
                 dbg(f"[render] phase={phase!r} win=None → {txt}")
@@ -696,7 +704,7 @@ class Overlay:
             draw = _fmt_pct(data.get("draw"))
             self.line.config(
                 text=f"胜 {_fmt_pct(win)}%   ·   败 {loss}%   ·   平 {draw}%",
-                fg="#d9bd82" if win >= 50 else "#b08a6a",
+                fg=self.console_colors.get("#d9bd82" if win >= 50 else "#b08a6a", "#d9bd82" if win >= 50 else "#b08a6a"),
                 font=self._font(16, True))
 
             # 用户核心需求：**受到不同伤害的可能性**。
@@ -708,9 +716,9 @@ class Overlay:
                 dist = str(data.get("detail") or "")
             if not dist:
                 dist = "（本场没有掉血概率数据）"
-            self.detail.config(text=dist, fg=DETAIL_FG, font=self._font(10, False))
+            self.detail.config(text=dist, fg=self.console_colors.get(DETAIL_FG, DETAIL_FG), font=self._font(10, False))
             # 用户要求：不显示"面板已读全"这类备注，保持面板干净
-            self.note.config(text="", fg=PANEL_BG)
+            self.note.config(text="", fg=self.console_colors.get(PANEL_BG, PANEL_BG))
             self._rendered_once = True
             self._last_render = ("result", phase, win, data.get("loss"), data.get("draw"))
             dbg("[render] 胜%s%% 败%s%% 平%s%% | %s" % (
@@ -835,6 +843,8 @@ class SettingsWindow:
         self.ov = overlay
         self.win = tk.Toplevel(overlay.root)
         self.win.title("影之幻境 · 悬浮层设置")
+        from page_artwork import settings_page
+        settings_page(self.win)
         self.win.configure(bg=SET_BG)
         self.win.attributes("-topmost", True)
         try:
@@ -848,7 +858,7 @@ class SettingsWindow:
         f = ("Microsoft YaHei UI", 10)
         fb = ("Microsoft YaHei UI", 11, "bold")
 
-        tk.Label(self.win, text="悬浮层设置", bg=SET_BG, fg="#ffb6c1",
+        tk.Label(self.win, text="悬浮层设置", bg=SET_BG, fg="#c9a86a",
                  font=fb).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
 
         def add_row(r, label, key, from_, to, step=1, fmt="{:.0f}"):

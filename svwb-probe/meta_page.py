@@ -100,6 +100,9 @@ class MetaWindow:
         self.tk = tk
         self.root = tk.Toplevel(master) if master is not None else tk.Tk()
         self.root.title("影之幻境 · 阵容统计")
+        self.root.withdraw()
+        from ui_theme import divider, theme_window, watch_console_theme
+        theme_window(self.root)
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
         self.f_t = _font(11, True)
@@ -109,13 +112,7 @@ class MetaWindow:
         pad = tk.Frame(self.root, bg=BG)
         pad.pack(fill="both", expand=True, padx=14, pady=10)
 
-        head = tk.Frame(pad, bg=BG)
-        head.pack(fill="x")
-        tk.Label(head, text="阵容统计", bg=BG, fg=GOLD, font=self.f_t,
-                 anchor="w").pack(side="left")
-        tk.Button(head, text="✕", command=self.close, bg=BG, fg=DIM,
-                  relief="flat", bd=0, padx=6, font=self.f_s,
-                  activebackground=BG, cursor="hand2").pack(side="right")
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         # 用户要求：这一行常驻
         tk.Label(pad, text=NOTE, bg=BG, fg=GOLD2, font=self.f_note,
@@ -123,7 +120,7 @@ class MetaWindow:
         self.status = tk.Label(pad, text="", bg=BG, fg=DIM, font=self.f_s,
                                anchor="w")
         self.status.pack(fill="x")
-        tk.Frame(pad, bg=RULE, height=1).pack(fill="x", pady=6)
+        divider(pad).pack(fill="x", pady=6)
 
         self.table = tk.Frame(pad, bg=BG)
         self.table.pack(fill="both", expand=True)
@@ -137,6 +134,9 @@ class MetaWindow:
                  bg=BG, fg=GOLD2, font=self.f_s).pack(side="left")
 
         self.refresh()
+        watch_console_theme(self.root)
+        from page_artwork import show_dialog
+        self.root.after_idle(lambda: show_dialog(self.root))
         try:
             self.root.attributes("-topmost", True)
         except Exception:

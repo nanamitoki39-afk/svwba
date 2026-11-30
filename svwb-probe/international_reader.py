@@ -243,7 +243,9 @@ def read_hand_view(handle, view):
             if uid is None or cid is None or not 10000000 <= cid <= 99999999:
                 return None
             out.append((uid, cid))
-        if (head != memory.read_mem(handle, collection, 32)
+        if (owner != memory.read_ptr(handle, owner_slot)
+                or collection != memory.read_ptr(handle, list_slot)
+                or head != memory.read_mem(handle, collection, 32)
                 or (count and slots != memory.read_mem(handle, array + 32, count * 8))):
             return None
         uids = [uid for uid, _cid in out]
@@ -252,6 +254,44 @@ def read_hand_view(handle, view):
         return out
     except (OSError, ValueError, TypeError, struct.error):
         return None
+
+
+def read_visible_attack(handle, view):
+    """Read the same attack values the followers display, in opponent/ally order."""
+    import opponent_public as layout
+    from selected_game_deck import Sample, Unavailable
+
+    sample = Sample(handle)
+    try:
+        sample.expect(view, "BattleView")
+        totals = []
+        for field in ("_oppoPlayer", "_allyPlayer"):
+            owner = sample.member(view, field)
+            if not layout.instance_of(handle, owner, "BattlePlayerView"):
+                return None
+            cards = sample.expect(sample.member(owner, "_fieldCards"), "List`1")
+            array, count = struct.unpack("<Qi", sample.read(cards + 16, 12))
+            capacity, = struct.unpack("<i", sample.read(array + 24, 4))
+            if not 0 <= count <= min(10, capacity) or capacity > 64:
+                return None
+            refs = sample.read(array + 32, count * 8) if count else b""
+            total = 0
+            for (card,) in struct.iter_unpack("<Q", refs):
+                name = layout.class_name(handle, card)
+                if name not in ("FieldUnitView", "FieldAmuletView"):
+                    return None
+                sample.expect(card, name)
+                if name == "FieldUnitView":
+                    attack = sample.member(card, "<Atk>k__BackingField", "<i")
+                    if attack < 0:
+                        return None
+                    total += attack
+            totals.append(total)
+        if sample.stable():
+            return totals
+    except (Unavailable, OSError, ValueError, TypeError, struct.error):
+        pass
+    return None
 
 
 def read_lives(handle, profile):
@@ -350,7 +390,7 @@ def _fail(where):
     return None
 
 
-def read_current(handle, profile):
+def read_current(handle, profile, public_hand=None):
     view = int(profile["view"], 16)
     if class_name(handle, view) != "BattleView":
         return _fail("不是 BattleView")
@@ -369,7 +409,7 @@ def read_current(handle, profile):
     # Players[1] is opponent (also used by the game's ally extra-PP/SE logic).
     # Do not identify sides by which hand is readable: public opponent cards
     # can make both hands readable, and opponent hidden IDs must not be read.
-    player = struct.unpack_from("<Q", players)[0]
+    player, opponent = struct.unpack("<QQ", players)
     if class_name(handle, player) != "BattleStatePlayerMpo":
         return _fail("我方 BattleStatePlayerMpo 不可读")
     head = memory.read_mem(handle, player, 160)
@@ -399,6 +439,17 @@ def read_current(handle, profile):
     played = [struct.unpack_from("<i", raw, i * 8)[0] for i in range(count)]
     if any(not 10000000 <= cid <= 99999999 for cid in played):
         return _fail("出牌记录含非法卡 id")
+    enemy = None
+    if opponent != player and class_name(handle, opponent) == "BattleStatePlayerMpo":
+        public_head = memory.read_mem(handle, opponent, 0x3C)
+        if public_head is not None:
+            opponent_hand_ptr, opponent_field_ptr = struct.unpack_from("<QQ", public_head, 16)
+            opponent_turn, = struct.unpack_from("<i", public_head, 0x38)
+            candidate = memory.read_board(handle, opponent, struct.unpack_from("<Q", public_head)[0],
+                                          opponent_hand_ptr, opponent_field_ptr, opponent_turn,
+                                          include_hand=False)
+            if candidate is not None:
+                enemy = {"field": candidate["field"], "life": candidate["life"]}
     if (head != memory.read_mem(handle, player, 160)
             or data != memory.read_ptr(handle, view + profile["data_offset"])
             or array != memory.read_ptr(handle, data + 16)
@@ -406,12 +457,17 @@ def read_current(handle, profile):
             or view_lifecycle(handle, view) != "active"):
         return _fail("读取期间状态已变化")
     import opponent_public
-    public = opponent_public.read_snapshot(handle, view)
+    if public_hand is not None:
+        public_hand.bind(view)
+        if opponent != player:
+            public_hand.observe_plays(opponent_public.read_public_plays(handle, opponent))
+    public = opponent_public.read_snapshot(handle, view, public_hand)
     return dict(board, addr=hex(player), turn=turn, maxpp=turn,
                 pp=struct.unpack_from("<i", head, 0x34)[0], handReady=True,
                 mulliganDone=bool(head[0x5C]), handSource="international_view",
                 played=played, destroyed=[], playedFromHand=dict(Counter(played)),
-                returnCounts={}, enemy=None, at=int(time.time() * 1000), **public)
+                returnCounts={}, enemy=enemy, boardAttack=read_visible_attack(handle, view),
+                at=int(time.time() * 1000), **public)
 
 
 
@@ -422,55 +478,85 @@ def _range_distance(rng, address):
     return min(abs(address - base), abs(address - (base + size)))
 
 
-def discover_views(handle, pid, pulse=lambda: None, klasses=None, hint=None):
-    """Find the display owner by class identity, never by a saved heap address.
+def _view_scan(handle, ranges, pulse):
+    return chunks(handle, ranges, time.monotonic() + 40, 16 * 1024**3, pulse=pulse)
 
-    扫描顺序：hint（上一局的 BattleView 地址）附近的区域优先，远处的内存最后扫。
-    pulse 由 chunks 按 64MB 节流，避免每读 4MB 都 OpenProcess 一次拖慢扫描。
-    """
-    def scan(ranges):
-        for base, data in chunks(handle, ranges, time.monotonic() + 40,
-                                 16 * 1024**3, pulse=pulse):
-            yield base, data
-    def matches(data, needle):
-        offset = data.find(needle)
-        while offset >= 0:
-            yield offset
-            offset = data.find(needle, offset + 1)
-    private = processes.regions(handle, private_only=True)
-    if not klasses:
+
+def _matches(data, needle):
+    offset = data.find(needle)
+    while offset >= 0:
+        yield offset
+        offset = data.find(needle, offset + 1)
+
+
+def discover_view_classes(handle, pulse):
+    def find(ranges):
         names = set()
-        for base, data in scan(processes.regions(handle)):
-            names.update(base + off for off in matches(data, b"BattleView\0"))
-        klasses = set()
-        needles = [struct.pack("<Q", addr) for addr in names]
-        for base, data in scan(private):
+        for base, data in _view_scan(handle, ranges, pulse):
+            names.update(base + off for off in _matches(data, b"BattleView\0"))
+        if not names:
+            return set()
+        needles = [struct.pack("<Q", name) for name in names]
+        for base, data in _view_scan(handle, processes.regions(handle, private_only=True), pulse):
             for needle in needles:
-                for off in matches(data, needle):
+                for off in _matches(data, needle):
                     addr = base + off - 16
-                    if addr % 8 == 0:
-                        # Validate the class' own name, not arbitrary strings.
-                        name_ptr = memory.read_ptr(handle, addr + 16)
-                        name = memory.read_mem(handle, name_ptr, 11) if name_ptr else None
-                        namespace = memory.read_ptr(handle, addr + 24)
-                        ns = memory.read_mem(handle, namespace, 13) if namespace else None
-                        if (name == b"BattleView\0" and ns == b"Wizard2.View\0"
-                                and memory.read_ptr(handle, addr + 64) == addr
-                                and memory.read_ptr(handle, addr + 72) == addr):
-                            klasses.add(addr)
-        print("国际服：找到展示类 %d 个" % len(klasses), flush=True)
-    candidates = {}
+                    if addr % 8 != 0:
+                        continue
+                    namespace = memory.read_ptr(handle, addr + 24)
+                    ns = memory.read_mem(handle, namespace, 13) if namespace else None
+                    if (ns == b"Wizard2.View\0" and memory.read_ptr(handle, addr + 64) == addr
+                            and memory.read_ptr(handle, addr + 72) == addr):
+                        return {addr}
+        return set()
+
+    mapped = processes.regions(handle, mapped_name="global-metadata.dat")
+    classes = find(mapped) if mapped else set()
+    if not classes:
+        classes = find(processes.regions(handle))
+    return classes
+
+
+def view_profile(handle, pid, created, view):
+    import opponent_public as layout
+    from selected_game_deck import _battle_view
+
+    identity = _battle_view(handle, view)
+    if not identity or identity[2] == "ended":
+        return None
+    slot = layout.member(handle, view, "_serverData")
+    data = memory.read_ptr(handle, slot) if slot else None
+    if not data or class_name(handle, data) != "BattleViewServerData":
+        return None
+    initialized = layout.member(handle, view, "_isBattleTypeInitialized")
+    if initialized and memory.read_mem(handle, initialized, 1) != b"\1":
+        return None
+    return dict(pid=pid, created=created, view=hex(view), data_offset=slot - view, side=1)
+
+
+def discover_views(handle, pid, pulse=lambda: None, klasses=None, hint=None):
+    """Search the verified view class and prefer the previous view's allocation region."""
+    if not klasses:
+        klasses = discover_view_classes(handle, pulse)
+    if not klasses:
+        return [], klasses
+    created = process_identity(handle)
+    private = processes.regions(handle, private_only=True)
     ordered = sorted(private, key=lambda rng: _range_distance(rng, hint)) if hint else private
-    for base, data in scan(ordered):
-        for klass in klasses:
-            needle = struct.pack("<Q", klass)
-            for off in matches(data, needle):
-                addr = base + off
-                if addr % 8 or addr in candidates:
+    needles = [struct.pack("<Q", klass) for klass in klasses]
+    candidates = {}
+    for base, data in _view_scan(handle, ordered, pulse):
+        for needle in needles:
+            for off in _matches(data, needle):
+                address = base + off
+                if address % 8 or address in candidates:
                     continue
-                if class_name(handle, addr) == "BattleView":
-                    candidates[addr] = dict(pid=pid, created=process_identity(handle),
-                                            view=hex(addr), data_offset=912, side=1)
+                profile = view_profile(handle, pid, created, address)
+                if not profile:
+                    continue
+                if view_lifecycle(handle, address) == "mulligan":
+                    return [profile], klasses
+                candidates[address] = profile
     return list(candidates.values()), klasses
 
 
@@ -481,7 +567,10 @@ def select_view(handle, candidates, hint=None):
         if sample is not None:
             valid.append((profile, sample))
     if not valid:
-        return None
+        opening = [profile for profile in candidates
+                   if view_lifecycle(handle, int(profile["view"], 16)) == "mulligan"
+                   and view_profile(handle, profile["pid"], profile["created"], int(profile["view"], 16))]
+        return opening[0] if len(opening) == 1 else None
     # More than one owner with different state is ambiguous; never pick an old
     # snapshot just because it has a larger turn/deck/card count.
     keys = {json.dumps({k: v for k, v in sample.items() if k not in ("at", "addr")},
@@ -493,93 +582,173 @@ def select_view(handle, candidates, hint=None):
 
 def live_read(pid, profile=None):
     import singleton
+    from selected_game_deck import Monitor
     if not singleton.acquire("SvwbFrida", strict=True):
         print("已有读取器正在运行", flush=True)
         return 3
     from reader_supervisor import register_reader
     register_reader(pid)
+    import battle_stats
     import frida_live as ledger
+    from opponent_public import PublicHandObservation
+    opponent = battle_stats.OpponentObservation()
+    public_hand = PublicHandObservation()
+    observed_view = None
     handle = memory.open_process(pid)
     if not handle:
         raise OSError("无法打开国际服")
+    deck_monitor = None
     try:
+        deck_monitor = Monitor(pid)
+        game_deck = None
         birth = process_identity(handle)
-        if profile and (profile.get("pid") != pid or profile.get("created") != birth):
+        if profile is None:
+            try:
+                profile = json.loads((HERE / "logs" / "international_session.json").read_bytes())
+            except (OSError, ValueError):
+                pass
+        if (not isinstance(profile, dict) or profile.get("pid") != pid or profile.get("created") != birth):
             profile = None
         ledger.clear_stop()
         state, draw = {}, dict(deck=None, hand=0, over=0, ret=False, mull=False)
         last_key, written, valid = None, 0, time.monotonic()
         result_state = {"ended_for": None}
-        try:
-            import battle_stats
-            deck_key = battle_stats.active_deck()
-        except Exception:
-            deck_key = None
+        deck_key = None
         candidates, klasses = [], None
         next_scan, pulse_at = 0, 0
+        idle_key, idle_written = None, 0
+        prewarmed = False
+        warming = False
+
+        class PreparationVisible(Exception):
+            pass
+
+        def write_idle(**flags):
+            nonlocal idle_key, idle_written
+            selected = (deck_monitor.opening_selection() if flags.get("opening")
+                        else deck_monitor.current_selection())
+            key = (flags, selected)
+            now = time.monotonic()
+            if key == idle_key and now - idle_written < 2:
+                return
+            ledger._write_snapshot(dict(idle=True, at=int(time.time()*1000), gameSelection=selected, **flags))
+            idle_key, idle_written = key, now
+
         def pulse():
             nonlocal pulse_at
             if ledger._stop_requested() or not ledger._pid_alive(pid):
                 raise InterruptedError("国际服读取已停止")
-            if time.monotonic() - pulse_at >= 2:
-                ledger._write_snapshot(dict(idle=True, at=int(time.time()*1000)))
+            if time.monotonic() - pulse_at >= .15 and (last_key is None or time.monotonic() - valid > 6):
+                write_idle(ended=phase == "ended", opening=phase == "mulligan")
                 pulse_at = time.monotonic()
+            if not warming and deck_monitor.current_selection(max_age=.25):
+                raise PreparationVisible
         while not ledger._stop_requested() and ledger._pid_alive(pid):
-            sample = read_current(handle, profile) if profile else None
+            phase = None
+            if profile is None and deck_monitor.view:
+                profile = view_profile(handle, pid, birth, deck_monitor.view)
+            sample = read_current(handle, profile, public_hand) if profile else None
+            opening_deck = None
             if profile and sample is None:
                 phase = view_lifecycle(handle, int(profile["view"], 16))
                 if phase == "ended":
+                    deck_monitor.view = int(profile["view"], 16)
                     if result_state["ended_for"] != int(profile["view"], 16):
+                        deck_monitor.finish_battle()
                         result_state["ended_for"] = int(profile["view"], 16)
                         win = read_result(handle, profile, result_state.get("lives"))
                         if win is not None:
                             try:
-                                import battle_stats
                                 battle_stats.record(
                                     win,
                                     event_id="intl:%s:%d" % (
                                         profile["view"], int(time.time() // 30)),
-                                    deck=deck_key)
+                                    deck=deck_key, opponent=opponent)
                                 print("国际服：对局结束，记%s" % ("胜" if win else "负"), flush=True)
                             except Exception as exc:
                                 print("国际服：记录胜负失败 %s" % exc, flush=True)
+                        opponent.clear()
+                        public_hand.clear()
+                        observed_view = None
                     if last_key is not None:
-                        ledger._write_snapshot(dict(idle=True, at=int(time.time()*1000)))
                         last_key = None
                         state.clear()
                         draw = dict(deck=None, hand=0, over=0, ret=False, mull=False)
                 elif phase == "mulligan":
+                    deck_monitor.note_opening()
+                    view = int(profile["view"], 16)
+                    try:
+                        opening_deck = deck_monitor.take_for_opening(handle, view, {})
+                        if opening_deck:
+                            deck_key = battle_stats.deck_key(opening_deck)
+                    except (OSError, ValueError) as exc:
+                        print("自动保存构筑卡组失败：", exc, flush=True)
+                    valid = time.monotonic()
+                    opponent.clear()
+                    public_hand.clear()
+                    observed_view = None
                     if last_key is not None:
-                        ledger._write_snapshot(dict(idle=True, at=int(time.time()*1000)))
                         last_key = None
                         state.clear()
                         draw = dict(deck=None, hand=0, over=0, ret=False, mull=False)
                 elif phase == "active":
                     result_state["ended_for"] = None
-            if sample is None and time.monotonic() - valid > 2:
-                hint = int(profile["view"], 16) if profile else None
+            prepared = deck_monitor.current_selection(max_age=.25) if sample is None else None
+            if prepared:
+                next_scan = 0
+            if sample is None and (last_key is None or time.monotonic() - valid > 6):
+                write_idle(ended=phase == "ended", opening=phase == "mulligan", constructedDeck=opening_deck)
+            if prepared and not klasses and not prewarmed:
+                prewarmed = True
+                warming = True
+                try:
+                    klasses = discover_view_classes(handle, pulse)
+                finally:
+                    warming = False
+            if sample is None and not prepared and time.monotonic() - valid > 2:
+                hint = int(profile["view"], 16) if profile else deck_monitor.view
                 profile = select_view(handle, candidates, hint)
                 if profile is None and time.monotonic() >= next_scan:
                     reason = ("；上次卡在：" + FAIL["where"]) if FAIL["where"] else ""
                     print("国际服：正在自动定位当前展示层%s" % reason, flush=True)
                     t0 = time.monotonic()
-                    candidates, klasses = discover_views(handle, pid, pulse, klasses, hint)
+                    try:
+                        candidates, klasses = discover_views(handle, pid, pulse, klasses, hint)
+                    except PreparationVisible:
+                        next_scan = 0
+                        continue
                     print("国际服：扫描 %.1fs，候选 %d 个" % (
                         time.monotonic() - t0, len(candidates)), flush=True)
                     profile = select_view(handle, candidates, hint)
-                    next_scan = time.monotonic() + 20
+                    next_scan = time.monotonic() + (1 if deck_monitor.opening_selection() else 8)
                 if profile:
                     target = HERE / "logs" / "international_session.json"
                     temp = target.with_suffix(".tmp")
                     temp.write_text(json.dumps(profile), encoding="utf8")
                     os.replace(temp, target)
-                    sample = read_current(handle, profile)
+                    sample = read_current(handle, profile, public_hand)
                     print("国际服：已连接当前展示层 " + profile["view"], flush=True)
-            if sample is None:
-                if time.monotonic() - valid > 6:
-                    ledger._write_snapshot(dict(idle=True, at=int(time.time()*1000)))
-            else:
+            if sample is not None:
+                idle_key = None
                 valid = time.monotonic()
+                if observed_view != profile["view"]:
+                    opponent.clear()
+                    observed_view = profile["view"]
+                    deck_key = None
+                    game_deck = None
+                view = int(observed_view, 16)
+                if game_deck is None:
+                    try:
+                        game_deck = deck_monitor.take_for_opening(
+                            handle, view, sample)
+                    except (OSError, ValueError) as exc:
+                        print("自动保存构筑卡组失败：", exc, flush=True)
+                    if game_deck is not None:
+                        deck_key = battle_stats.deck_key(game_deck)
+                deck_monitor.view = view
+                if game_deck is not None:
+                    sample["constructedDeck"] = game_deck
+                opponent.observe(sample)
                 result_state["lives"] = read_lives(handle, profile)
                 ledger._track_deck_cards(state, sample)
                 ledger._track_draw(draw, sample)
@@ -591,6 +760,8 @@ def live_read(pid, profile=None):
                     last_key, written = key, time.monotonic()
             time.sleep(0.05)
     finally:
+        if deck_monitor is not None:
+            deck_monitor.stop()
         memory.kernel32.CloseHandle(handle)
         ledger.clear_stop()
     return 0
@@ -611,13 +782,7 @@ def main():
             "shadowversewb.exe", "shadowverseworldsbeyond.exe"):
         parser.error("未找到 Steam 国际服，请先启动游戏")
     if not args.cards:
-        profile_path = HERE / "logs" / "international_session.json"
-        profile = None
-        try:
-            profile = json.loads(profile_path.read_bytes())
-        except (OSError, ValueError):
-            pass
-        return live_read(pid, profile)
+        return live_read(pid)
     import singleton
     if not singleton.acquire("SvwbFrida", strict=True):
         print("已有读取器正在运行，请等待其退出。", flush=True)

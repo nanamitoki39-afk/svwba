@@ -51,16 +51,15 @@ def stats():
 
 
 def deck_key(item):
-    return item.get("stats_id") or ("name:" + item["name"])
+    from constructed_decks import key
+    return key(item)
 
 
-def active_deck():
+def active_deck(*, fallback=False):
+    import constructed_decks
     path = os.path.join(HERE, "gamedata", "user_decks.json")
     try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return next((deck_key(x) for x in data.get("decks", []) if x.get("name")
-                     and x["name"] == data.get("active")), None)
+        return constructed_decks.current_key(constructed_decks.load(path), fallback=fallback) or None
     except (OSError, ValueError):
         return None
 
@@ -76,11 +75,59 @@ def reset_deck(key):
         _save(data)
 
 
-def record(win, event_id=None, deck=None):
+CRAFTS = ("中立", "精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者")
+
+
+class OpponentObservation:
+    """Accumulate cards already visible on the opponent's public board."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.cards = set()
+        self.craft = None
+
+    def observe(self, snapshot):
+        enemy = snapshot.get("enemy")
+        if not isinstance(enemy, dict):
+            return
+        craft = enemy.get("class")
+        if type(craft) is int and 1 <= craft < len(CRAFTS):
+            self.craft = craft
+        for card in enemy.get("field") or ():
+            cid = card.get("cardId") if isinstance(card, dict) else None
+            if type(cid) is int and 10000000 <= cid <= 99999999:
+                self.cards.add(cid)
+
+    def details(self):
+        return {"enemy_cards": sorted(self.cards), "enemy_craft": self.craft}
+
+
+def match_history():
+    data = _load()
+    return data.get("matches", data.get("history")) or []
+
+
+def reset_match_history():
+    """Clear the battle history view and retain recent IDs for deduplication."""
+    with _write_lock():
+        data = _load()
+        matches = data.get("matches", data.get("history")) or []
+        ids = [entry["id"] for entry in matches if isinstance(entry, dict) and entry.get("id")]
+        previous = data.get("cleared_match_ids") or []
+        data["cleared_match_ids"] = list(dict.fromkeys(ids + previous))[:500]
+        data["matches"] = []
+        _save(data)
+
+
+def record(win, event_id=None, deck=None, opponent=None):
     """记录一局结果，返回最新 stats()；加锁避免多个窗口同时写丢记录。"""
     with _write_lock():
         d = _load()
-        if event_id and any(e.get("id") == event_id for e in d.get("history", []) if isinstance(e, dict)):
+        matches = list(d.get("matches", d.get("history")) or [])
+        if event_id and (event_id in (d.get("cleared_match_ids") or ()) or
+                         any(e.get("id") == event_id for e in matches if isinstance(e, dict))):
             return stats()
         key = "wins" if win else "losses"
         if deck:
@@ -93,6 +140,9 @@ def record(win, event_id=None, deck=None):
         if event_id:
             entry["id"] = event_id
         hist.insert(0, entry)
+        details = opponent.details() if opponent else {}
+        matches.insert(0, {**entry, **details})
+        d["matches"] = matches[:500]
         d["history"] = hist[:100]
         d["at"] = now
         _save(d)
@@ -112,5 +162,8 @@ def _save(d):
 def reset():
     with _write_lock():
         data = _load()
-        _save({"deck_counts": data.get("deck_counts", {})})
+        data.setdefault("matches", data.get("history") or [])
+        for key in ("wins", "losses", "history", "at"):
+            data.pop(key, None)
+        _save(data)
     return stats()

@@ -26,11 +26,21 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 EXE_KEYS = ("shadowverse", "mumu")
 
 # 标题里出现这些 → 一律排除（哪怕标题含"影之诗"）
+# 播放器也要排除：用户目录里常有「影之诗」相关视频，大窗口播放时会被误判成游戏。
 TITLE_BLOCK = ("deepseek", "harness", "chrome", "edge", "firefox",
-               "文件资源管理器", "explorer", "visual studio", "notepad")
+               "文件资源管理器", "explorer", "visual studio", "notepad",
+               "potplayer", "pot player", "vlc", "mpc-hc", "mpc-be",
+               "wmplayer", "windows media player", "bilibili", "哔哩哔哩",
+               "爱奇艺", "腾讯视频", "优酷", "迅雷")
 
 # 进程名里出现这些 → 排除（我们自己的窗口）
-EXE_BLOCK = ("python.exe", "pythonw.exe", "explorer.exe", "code.exe")
+EXE_BLOCK = ("python.exe", "pythonw.exe", "explorer.exe", "code.exe",
+             "potplayer.exe", "vlc.exe", "mpc-hc64.exe", "mpc-hc.exe",
+             "wmplayer.exe", "msedge.exe", "chrome.exe")
+
+# 低分辨率或缩小窗口时仍尝试识别；在同等类型里优先更大的窗口。
+MIN_W, MIN_H = 640, 360
+PREFERRED_W, PREFERRED_H = 800, 500
 
 
 def _exe_of(hwnd):
@@ -60,8 +70,39 @@ def _title_of(hwnd):
     return buf.value
 
 
+def classify_game_window(exe, title, w, h):
+    """给窗口打分。返回 (tier, size_bonus, area)，越大越像游戏；不符合则 None。
+
+    tier: 3=影之诗进程, 2=MuMu 模拟器, 1=仅标题匹配。
+    尺寸下限 640x360，兼容小窗/低分辨率；同时满足 800x500 的窗口优先。
+    """
+    try:
+        w, h = int(w), int(h)
+    except (TypeError, ValueError):
+        return None
+    if w < MIN_W or h < MIN_H:
+        return None
+    exe = (exe or "").lower()
+    title = title or ""
+    low_title = title.lower()
+    if any(b in low_title for b in TITLE_BLOCK):
+        return None
+    if any(exe.endswith(b) for b in EXE_BLOCK):
+        return None
+    if "shadowverse" in exe:
+        tier = 3
+    elif "mumu" in exe or "mumu" in low_title:
+        tier = 2
+    elif "影之诗" in title:
+        tier = 1
+    else:
+        return None
+    size_bonus = 1 if (w >= PREFERRED_W and h >= PREFERRED_H) else 0
+    return (tier, size_bonus, w * h)
+
+
 def find_game_hwnd():
-    """返回游戏顶层窗口句柄；找不到返回 0"""
+    """返回游戏顶层窗口句柄；找不到返回 0。多窗口时选最像游戏且更大的那个。"""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -71,26 +112,20 @@ def find_game_hwnd():
         title = _title_of(hwnd)
         if not title:
             return True
-        low_title = title.lower()
-        if any(b in low_title for b in TITLE_BLOCK):
-            return True
         pid, exe = _exe_of(hwnd)
-        if not exe:
-            return True
-        if any(exe.endswith(b) for b in EXE_BLOCK):
-            return True
-        hit = any(k in exe for k in EXE_KEYS) or ("影之诗" in title) or ("mumu" in low_title)
-        if not hit:
-            return True
         r = wt.RECT()
         _user32.GetWindowRect(hwnd, ctypes.byref(r))
         w, h = r.right - r.left, r.bottom - r.top
-        if w >= 800 and h >= 500:
-            found.append((hwnd, pid))
+        score = classify_game_window(exe, title, w, h)
+        if score:
+            found.append((score, hwnd, pid))
         return True
 
     _user32.EnumWindows(_cb, 0)
-    return found[0][0] if found else 0
+    if not found:
+        return 0
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found[0][1]
 
 
 def game_is_foreground():
