@@ -8,8 +8,8 @@ using System.Text;
 [assembly: AssemblyTitle("影之诗助手")]
 [assembly: AssemblyDescription("影之诗助手控制台")]
 [assembly: AssemblyProduct("影之诗助手")]
-[assembly: AssemblyFileVersion("1.1.5.2")]
-[assembly: AssemblyInformationalVersion("1.1.5.2")]
+[assembly: AssemblyFileVersion("1.1.5.3")]
+[assembly: AssemblyInformationalVersion("1.1.5.3")]
 
 internal static class ConsoleHost
 {

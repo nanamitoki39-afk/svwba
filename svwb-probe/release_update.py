@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -329,3 +330,37 @@ def install(release, proxy="", root=ROOT, report=lambda message: None):
         source_marker.write_text(root.name, encoding="utf-8")
         stage.rename(target)
     return target
+
+
+def _check_launch_target(target, root=ROOT):
+    target = Path(target)
+    tag = installed_tag(target)
+    if (version(tag) <= installed_version(root) or staged_target(Release(tag), root) != target
+            or not (target / "启动.bat").is_file()):
+        raise ValueError("找不到已准备好的新版助手")
+    return target
+
+
+def schedule_launch(target, python):
+    target = _check_launch_target(target)
+    subprocess.Popen([python, "-B", __file__, "--start-prepared", str(target), str(os.getpid())],
+                     cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def _launch_after_exit(target, previous_pid):
+    from parent_guard import _alive
+    target = _check_launch_target(target)
+    deadline = time.monotonic() + 60
+    while _alive(previous_pid):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("旧版助手尚未退出，请退出后重新打开新版。")
+        time.sleep(.25)
+    os.startfile(target / "启动.bat")
+
+
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--start-prepared":
+    try:
+        _launch_after_exit(sys.argv[2], int(sys.argv[3]))
+    except (OSError, ValueError) as exc:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, str(exc), "启动新版", 0x10)

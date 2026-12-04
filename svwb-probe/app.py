@@ -611,7 +611,7 @@ class SettingsDialog:
                            highlightthickness=0).pack(side="left")
         return v
 
-    def buttons(self, on_apply, label="应用并重启", *, cancel=True):
+    def buttons(self, on_apply, label="应用并重启", *, cancel=True, primary_fg="#1a1209"):
         if not hasattr(self, "_settings_canvas"):
             tk.Frame(self.w, bg=RULE, height=1).pack(fill="x", padx=16, pady=(6, 0))
         bar = tk.Frame(self.w, bg=BG)
@@ -620,8 +620,8 @@ class SettingsDialog:
             tk.Frame(self.w, bg=RULE, height=1).pack(side="bottom", fill="x", padx=16)
         else:
             bar.pack(fill="x", padx=16, pady=8)
-        tk.Button(bar, text=label, command=on_apply, bg=GOLD, fg="#1a1209",
-                  activebackground=GOLD_HI, activeforeground="#000000",
+        tk.Button(bar, text=label, command=on_apply, bg=GOLD, fg=primary_fg,
+                  activebackground=GOLD_HI, activeforeground=primary_fg,
                   relief="flat", bd=0, padx=12, pady=5, font=self.f_s,
                   cursor="hand2").pack(side="right")
         if cancel:
@@ -787,12 +787,14 @@ class App:
                   font=self.f_s, activebackground=BG,
                   cursor="hand2").pack(side="left", padx=(6, 0))
         update_button = tk.Button(vrow, text="更新",
-                                  command=lambda: self.open_console_settings("通用"),
-                                  bg=BG, fg=GOLD, relief="flat", bd=0, padx=6,
-                                  font=self.f_s, activebackground=BG, cursor="hand2")
+                                  bg=GOLD, fg="#14253b", relief="flat", bd=0, padx=10,
+                                  font=self.f_s, activebackground=GOLD_HI,
+                                  activeforeground="#14253b", disabledforeground="#435167", cursor="hand2")
         update_button.pack(side="left", padx=(6, 0))
         from update_panel import UpdatePanel
-        self.update_panel = UpdatePanel(self.root, update_button)
+        self.update_panel = UpdatePanel(self.root, update_button,
+                                        lambda: self.open_console_settings("通用"),
+                                        self.start_prepared_update)
         ui_theme.divider(self.pad).pack(fill="x",padx=14,pady=5)
 
         # ── 模块页签：影之幻境 / 影之诗（2026-10-21）──
@@ -2610,6 +2612,15 @@ class App:
         except Exception as e:
             print("重启控制台失败：%s" % e)
             return
+        self._finish_restart()
+
+    def start_prepared_update(self, target):
+        import release_update
+        self._save_running_state()
+        release_update.schedule_launch(target, PY)
+        self._finish_restart()
+
+    def _finish_restart(self):
         # 主线程立刻返回，窗口保持响应；子进程（含 frida 优雅停）在后台处理
         def _finish():
             try:
