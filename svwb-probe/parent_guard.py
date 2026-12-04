@@ -48,6 +48,33 @@ def _alive(pid):
         return True            # 判断不了就当活着，宁可留着
 
 
+def wait_for_exit(pid, timeout_ms=60000):
+    """Wait for the exact Windows process handle through a console restart."""
+    from ctypes import wintypes as W
+
+    if pid <= 0 or pid == os.getpid():
+        raise ValueError("旧版助手进程号无效")
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = (W.DWORD, W.BOOL, W.DWORD)
+    api.OpenProcess.restype = W.HANDLE
+    api.WaitForSingleObject.argtypes = (W.HANDLE, W.DWORD)
+    api.WaitForSingleObject.restype = W.DWORD
+    api.CloseHandle.argtypes = (W.HANDLE,)
+    handle = api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        if ctypes.get_last_error() == 87:  # The previous process already exited.
+            return
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        result = api.WaitForSingleObject(handle, timeout_ms)
+        if result == 258:
+            raise TimeoutError("旧版助手尚未退出，请退出后重新打开新版。")
+        if result != 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        api.CloseHandle(handle)
+
+
 def orphaned():
     """控制台 pid 记录存在、但进程已经没了 → True（面板应当退出）。"""
     try:

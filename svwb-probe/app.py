@@ -1103,25 +1103,14 @@ class App:
         self.quit_app()
 
     def quit_app(self):
-        """退出：记录运行状态 → 移除托盘图标 → 停子进程 → 清历史 → 关窗口"""
-        self._save_running_state()
+        """Save state and let child processes finish before exiting."""
+        if getattr(self, "_shutting_down", False):
+            return
         try:
-            self.tray.destroy()
-        except Exception:
-            pass
-        def _shutdown():
-            try:
-                self.stop_all()
-            finally:
-                cleanup_snapshots(force=True)
-        try:
-            threading.Thread(target=_shutdown, daemon=True).start()
-        except Exception:
-            _shutdown()
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+            self._save_running_state()
+        except OSError as exc:
+            print("退出时保存运行状态失败：", exc)
+        self._finish_shutdown(clear_snapshots=True)
 
     def _hwnd(self):
         """
@@ -2292,6 +2281,8 @@ class App:
 
     def _stop_frida(self, p=None):
         """请求读取器卸载；等待在后台线程，不阻塞 Tk/UI 或游戏关闭。"""
+        if p is None:
+            return
         stop = os.path.join(LOGS, "_frida.stop")
         try:
             os.makedirs(LOGS, exist_ok=True)
@@ -2301,7 +2292,7 @@ class App:
             pass
 
         def _finish():
-            if p is not None and p.poll() is None:
+            if p.poll() is None:
                 try:
                     p.wait(timeout=3)
                 except Exception:
@@ -2310,10 +2301,13 @@ class App:
                 os.remove(stop)
             except Exception:
                 pass
-        try:
-            threading.Thread(target=_finish, daemon=True).start()
-        except Exception:
-            pass
+        if threading.current_thread() is threading.main_thread():
+            try:
+                threading.Thread(target=_finish, daemon=True).start()
+            except RuntimeError:
+                _finish()
+        else:
+            _finish()
 
     def _cmd_for(self, key):
         if key == "overlay":
@@ -2592,12 +2586,14 @@ class App:
         停子进程（尤其 frida 要等 unload）不能放在主线程——否则窗口会卡成
         Windows 的「未响应」。
         """
+        if getattr(self, "_shutting_down", False):
+            return
         try:
             self._save_running_state()
         except Exception:
             pass
         try:
-            args = [PY, os.path.join(HERE, "app.py"), "--delay", "6"]
+            args = [PY, os.path.join(HERE, "app.py"), "--wait-for-pid", str(os.getpid())]
             host = os.path.join(HERE, "svwb-console.exe")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = None
@@ -2612,27 +2608,48 @@ class App:
         except Exception as e:
             print("重启控制台失败：%s" % e)
             return
-        self._finish_restart()
+        self._finish_shutdown()
 
     def start_prepared_update(self, target):
+        if getattr(self, "_shutting_down", False):
+            return
         import release_update
         self._save_running_state()
         release_update.schedule_launch(target, PY)
-        self._finish_restart()
+        self._finish_shutdown()
 
-    def _finish_restart(self):
-        # 主线程立刻返回，窗口保持响应；子进程（含 frida 优雅停）在后台处理
+    def _finish_shutdown(self, *, clear_snapshots=False):
+        self._shutting_down = True
+        self.root.withdraw()
+        try:
+            self.tray.destroy()
+        except Exception:
+            pass
+
         def _finish():
             try:
                 self.stop_all()
-            except Exception:
-                pass
-            os._exit(0)
+            except Exception as exc:
+                print("关闭后台组件失败：", exc)
+            finally:
+                if clear_snapshots:
+                    cleanup_snapshots(force=True)
 
+        worker = threading.Thread(target=_finish, daemon=True)
         try:
-            threading.Thread(target=_finish, daemon=True).start()
-        except Exception:
+            worker.start()
+        except RuntimeError:
             _finish()
+            self.root.destroy()
+            return
+
+        def finish_when_stopped():
+            if worker.is_alive():
+                self.root.after(45, finish_when_stopped)
+            else:
+                self.root.destroy()
+
+        finish_when_stopped()
 
     def stop_all(self):
         for key in ("overlay", "panel", "leader"):
@@ -2665,6 +2682,8 @@ class App:
             pass
 
     def _tick(self):
+        if getattr(self, "_shutting_down", False):
+            return
         self._check_show_request()
         self._update_status()
         self._apply_style()
@@ -3424,6 +3443,13 @@ def _ensure_std_streams():
 
 def main(root=None, splash=None, on_ready=None):
     _ensure_std_streams()
+    if "--wait-for-pid" in sys.argv:
+        import parent_guard
+        try:
+            parent_guard.wait_for_exit(int(sys.argv[sys.argv.index("--wait-for-pid") + 1]))
+        except (IndexError, ValueError, OSError) as exc:
+            print("无法重启控制台：", exc, flush=True)
+            return 1
     # 重启控制台时带 --delay N：等旧进程退出、释放单实例锁后再启动
     if "--delay" in sys.argv:
         try:

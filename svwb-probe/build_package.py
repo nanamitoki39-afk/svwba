@@ -91,7 +91,7 @@ PROBE_FILES = [
     "companion_knowledge.json",    # AI 陪玩的影之诗黑话/梗知识库
     "ai_settings.py",              # AI 设置窗口
     "upgrade_helper.py",           # 启动时检测旧版本：迁移数据 + 清理旧目录
-    "版本.txt",                    # 版本号（升级检测用）
+    "更新修订.txt", "版本.txt",                    # 版本号（升级检测用）
     "splash_gallery.py", "startup_splash.py", "page_artwork.py", "console_surface.py",
     "pet_models.py", "pet_model_settings.py", "pet_hotkeys.py",
     "pet_view.py",                 # 鲸鱼娘宠物窗口（Live2D）

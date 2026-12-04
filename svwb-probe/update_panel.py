@@ -50,6 +50,9 @@ class UpdatePanel:
     def main_action(self):
         if self.busy:
             return
+        if self._recover_prepared():
+            self._run("")
+            return
         if self.target or (self.release and self.release.url):
             self._run(release_update.preferences()[2])
         else:
@@ -73,11 +76,29 @@ class UpdatePanel:
         self.button.configure(text="正在启动新版", state="disabled")
 
     def _automatic(self):
+        if self.busy or self._recover_prepared():
+            return
         enabled, download, proxy = release_update.preferences()
         if download and self.release and self.release.url and not self.target:
             self._start(proxy, install=True)
         elif (enabled or download) and not self.checked:
             self._start(proxy, install=False)
+
+    def _recover_prepared(self):
+        try:
+            target = release_update.find_staged_update()
+        except OSError:
+            return False
+        if target is None:
+            if self.target is not None:
+                self.target = None
+                self.status.set("新版目录已移走")
+                self._refresh_action()
+            return False
+        self.target = target
+        self.status.set("新版已准备好。点击「启动新版」切换。")
+        self._refresh_action()
+        return True
 
     def _start(self, proxy, install, *, show_error=False):
         if self.busy:

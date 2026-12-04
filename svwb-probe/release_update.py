@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -17,7 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies
 from zipfile import ZipFile
 
-from upgrade_helper import DATA, migrate_overlay_settings, profile
+from upgrade_helper import VERSION_DIR, migrate_data, record_migration
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +30,7 @@ MAX_DOWNLOAD = 512 * 1024**2
 MAX_EXTRACTED = 2 * 1024**3
 CHUNK = 256 * 1024
 CURL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/curl.exe"
+UPDATE_FOLDER = "影之诗助手在线更新"
 
 
 def version(value):
@@ -48,6 +48,25 @@ def installed_tag(root=ROOT):
     return "v" + ".".join(map(str, installed_version(root)))
 
 
+def installed_revision(root=ROOT):
+    try:
+        revision = (root / "svwb-probe/更新修订.txt").read_text(encoding="utf-8-sig").strip()
+    except FileNotFoundError:
+        return 0
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", revision):
+        raise ValueError("更新修订格式不正确")
+    return int(revision)
+
+
+def _installed_build(root):
+    return installed_version(root), installed_revision(root)
+
+
+def _announcement_key(tag):
+    revision = installed_revision()
+    return f"{tag}-r{revision}" if revision else tag
+
+
 def announcement():
     tag = installed_tag()
     marker = PREFS.with_name("announcement-seen.txt")
@@ -59,7 +78,7 @@ def announcement():
     if heading.strip() != tag or not notes.strip():
         return None
     try:
-        if marker.read_text(encoding="utf-8").strip() == tag:
+        if marker.read_text(encoding="utf-8").strip() == _announcement_key(tag):
             return None
     except OSError:
         pass
@@ -70,7 +89,7 @@ def mark_announcement(tag):
     marker = PREFS.with_name("announcement-seen.txt")
     marker.parent.mkdir(parents=True, exist_ok=True)
     temporary = marker.with_suffix(".tmp")
-    temporary.write_text(tag + "\n", encoding="utf-8")
+    temporary.write_text(_announcement_key(tag) + "\n", encoding="utf-8")
     temporary.replace(marker)
 
 
@@ -130,6 +149,11 @@ class Release:
     url: str = ""
     sha256: str = ""
     size: int = 0
+    revision: int = 0
+
+    @property
+    def build(self):
+        return version(self.tag), self.revision
 
 
 def _curl_fetch(url, path, proxy, accept, limit, timeout, report=None):
@@ -164,7 +188,7 @@ def _curl_fetch(url, path, proxy, accept, limit, timeout, report=None):
 
 
 def check(proxy="", root=ROOT):
-    current = installed_version(root)
+    current, local_revision = _installed_build(root)
     try:
         if CURL.is_file():
             with tempfile.TemporaryDirectory(prefix="svwba-check-") as scratch:
@@ -186,19 +210,25 @@ def check(proxy="", root=ROOT):
     if release.get("draft") or release.get("prerelease"):
         return None
     latest = version(release["tag_name"])
-    if latest <= current:
+    if latest < current:
         return None
     tag = "v" + ".".join(map(str, latest))
-    name = f"svwba-windows-{tag}.zip"
-    url = f"{RELEASES}/download/{tag}/{name}"
+    pattern = re.compile(rf"svwba-windows-{re.escape(tag)}(?:-r([1-9][0-9]{{0,5}}))?\.zip")
+    candidates = []
     for asset in release.get("assets", ()):
-        if asset.get("name") != name or asset.get("browser_download_url") != url:
+        name = asset.get("name") or ""
+        match = pattern.fullmatch(name)
+        url = f"{RELEASES}/download/{tag}/{name}"
+        if match is None or asset.get("browser_download_url") != url:
+            continue
+        revision = int(match[1] or 0)
+        if latest == current and revision <= local_revision:
             continue
         digest = re.fullmatch(r"sha256:([0-9a-f]{64})", asset.get("digest") or "")
         size = asset.get("size")
         if digest and type(size) is int and 0 < size <= MAX_DOWNLOAD and asset.get("state") == "uploaded":
-            return Release(tag, url, digest[1], size)
-    return Release(tag)
+            candidates.append(Release(tag, url, digest[1], size, revision))
+    return max(candidates, key=lambda item: item.revision, default=Release(tag) if latest > current else None)
 
 
 def _download(release, path, proxy, report):
@@ -257,85 +287,112 @@ def _unpack(path, folder, name):
     return folder / name
 
 
-def _preserve_data(root, stage):
-    extra = ("companion_config.json", "logs/update-settings.json", "logs/card-subtitle-window.json",
-             "logs/tracker-window.json", "logs/panel-settings.json", "logs/leader-settings.json",
-             "logs/judge-settings.json", "logs/meta-settings.json", "logs/panel-pos.json")
-    paths = [f"svwb-probe/{part}" for part in (*DATA, *extra)]
-    for relative in paths:
-        source, dest = root / relative, stage / relative
-        if source.is_file():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, dest)
-    migrate_overlay_settings(root, stage)
-    source_config = profile(root / "svwb-probe")
-    target_config = profile(stage / "svwb-probe")
-    if source_config.is_file():
-        target_config.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source_config, target_config)
-    old_backgrounds = root / "svwb-probe/assets/home"
-    if not old_backgrounds.is_symlink() and old_backgrounds.is_dir():
-        new_backgrounds = stage / "svwb-probe/assets/home"
-        new_backgrounds.mkdir(parents=True, exist_ok=True)
-        for asset in old_backgrounds.iterdir():
-            if (not asset.is_symlink() and asset.is_file() and
-                    (asset.name == "names.json" or re.fullmatch(r"hi_.*\.(webp|jpg|jpeg|png|mp4)", asset.name, re.I))):
-                shutil.copyfile(asset, new_backgrounds / asset.name)
-    relative = "svwb-probe/logs/companion-chat.sqlite3"
-    if (root / relative).is_file():
-        dest = stage / relative
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        from contextlib import closing
-        with closing(sqlite3.connect((root / relative).as_uri() + "?mode=ro", uri=True)) as source:
-            with closing(sqlite3.connect(dest)) as output:
-                source.backup(output)
-    marker = stage / "svwb-probe/logs/.upgrade-complete"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(root.name, encoding="utf-8")
+def _install_base(root):
+    parent = root.parent
+    if parent.name.startswith("install-") and parent.parent.name == UPDATE_FOLDER:
+        return parent.parent.parent
+    return parent
+
+
+def _install_parents(root):
+    base = _install_base(root)
+    yield base
+    alternatives = base / UPDATE_FOLDER
+    if alternatives.is_dir() and alternatives.resolve() == alternatives:
+        for folder in sorted(alternatives.iterdir()):
+            if folder.name.startswith("install-") and folder.is_dir() and folder.resolve() == folder:
+                yield folder
+
+
+def _is_staged(target, release, root):
+    info = target / "svwb-probe/logs"
+    try:
+        origin = info / ".update-origin"
+        owner_matches = (origin.read_text("utf-8").strip() == str(root) if origin.is_file() else
+                         release.build[0] > installed_version(root) and
+                         any((info / name).is_file() and (info / name).read_text("utf-8").strip() == root.name
+                             for name in (".update-source", ".update-prepared", ".upgrade-complete")))
+        return (owner_matches and target.resolve() == target and _installed_build(target) == release.build and
+                all((target / file).is_file() for file in ("启动.bat", "svwb-probe/app.py", "svwb-probe/launch.vbs")) and
+                target != root)
+    except (OSError, ValueError):
+        return False
 
 
 def staged_target(release, root=ROOT):
-    target = root.parent / f"影之诗助手-{release.tag}"
-    info = target / "svwb-probe/logs"
-    try:
-        if (target.resolve() == target and installed_version(target) == version(release.tag) and
-                any((info / name).is_file() and (info / name).read_text("utf-8").strip() == root.name
-                    for name in (".update-source", ".upgrade-complete"))):
-            return target
-    except (OSError, ValueError):
-        pass
-    return None
+    leaf = f"影之诗助手-{release.tag}"
+    return next((parent / leaf for parent in _install_parents(root)
+                 if _is_staged(parent / leaf, release, root)), None)
+
+
+def find_staged_update(root=ROOT):
+    current = _installed_build(root)
+    newest = None
+    for folder in (item for parent in _install_parents(root) for item in parent.iterdir()):
+        if not VERSION_DIR.fullmatch(folder.name):
+            continue
+        tag = folder.name.removeprefix("影之诗助手-")
+        try:
+            release = Release(tag, revision=installed_revision(folder))
+            build = release.build
+        except (OSError, ValueError):
+            continue
+        if build > current and _is_staged(folder, release, root):
+            current = build
+            newest = folder
+    return newest
 
 
 def install(release, proxy="", root=ROOT, report=lambda message: None):
-    if not release.url or version(release.tag) <= installed_version(root):
+    if not release.url or release.build <= _installed_build(root):
         raise ValueError("没有可安装的更新")
     name = f"影之诗助手-{release.tag}"
-    target = root.parent / name
-    if target.exists():
-        raise FileExistsError(f"{name} 已存在，请检查同级目录")
+    if prepared := staged_target(release, root):
+        return prepared
     with tempfile.TemporaryDirectory(prefix=".svwba-update-", dir=root.parent) as scratch:
         staging = Path(scratch)
         bundle = staging / "update.zip"
         _download(release, bundle, proxy, report)
         report("正在解压并准备新版")
         stage = _unpack(bundle, staging, name)
-        if (installed_version(stage) != version(release.tag) or
+        if (_installed_build(stage) != release.build or
                 not all((stage / file).is_file() for file in
                         ("启动.bat", "svwb-probe/app.py", "svwb-probe/launch.vbs"))):
             raise ValueError("更新包缺少启动文件或版本不匹配")
-        # Migrate at first launch, when the previous version has flushed its current data.
-        source_marker = stage / "svwb-probe/logs/.update-source"
-        source_marker.parent.mkdir(parents=True, exist_ok=True)
-        source_marker.write_text(root.name, encoding="utf-8")
-        stage.rename(target)
+        base = _install_base(root)
+        target = base / name
+        logs = stage / "svwb-probe/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / ".update-origin").write_text(str(root), encoding="utf-8")
+        if base == root.parent and not target.exists() and not target.is_symlink():
+            source_marker = logs / ".update-source"
+            source_marker.write_text(root.name, encoding="utf-8")
+            try:
+                stage.rename(target)
+                return target
+            except FileExistsError:
+                source_marker.unlink()
+
+        alternatives = base / UPDATE_FOLDER
+        alternatives.mkdir(exist_ok=True)
+        if alternatives.resolve() != alternatives:
+            raise OSError("在线更新目录已被重定向")
+        parent = Path(tempfile.mkdtemp(prefix="install-", dir=alternatives))
+        target = parent / name
+        try:
+            (logs / ".update-prepared").write_text(root.name, encoding="utf-8")
+            stage.rename(target)
+        except Exception:
+            parent.rmdir()
+            raise
     return target
 
 
 def _check_launch_target(target, root=ROOT):
     target = Path(target)
     tag = installed_tag(target)
-    if (version(tag) <= installed_version(root) or staged_target(Release(tag), root) != target
+    release = Release(tag, revision=installed_revision(target))
+    if (release.build <= _installed_build(root) or staged_target(release, root) != target
             or not (target / "启动.bat").is_file()):
         raise ValueError("找不到已准备好的新版助手")
     return target
@@ -347,14 +404,17 @@ def schedule_launch(target, python):
                      cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def _launch_after_exit(target, previous_pid):
-    from parent_guard import _alive
-    target = _check_launch_target(target)
-    deadline = time.monotonic() + 60
-    while _alive(previous_pid):
-        if time.monotonic() >= deadline:
-            raise TimeoutError("旧版助手尚未退出，请退出后重新打开新版。")
-        time.sleep(.25)
+def _launch_after_exit(target, previous_pid, root=ROOT):
+    from parent_guard import wait_for_exit
+    target = _check_launch_target(target, root)
+    wait_for_exit(previous_pid)
+    info = target / "svwb-probe/logs"
+    if (info / ".update-prepared").is_file():
+        marker = info / ".upgrade-complete"
+        if not marker.is_file():
+            migrate_data(root, target)
+            record_migration(marker, root.name)
+        (info / ".update-prepared").unlink(missing_ok=True)
     os.startfile(target / "启动.bat")
 
 
