@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HIST = os.path.join(HERE, "logs", "history.json")
 
 
-HEROES_JSON = os.path.join(HERE, "..", "dsh-shadowverse-huanjing",
+HEROES_JSON = os.path.join(HERE, "..", "shadowverseworldbyd",
                            "lib", "knowledge", "heroes.json")
 _hero_cache = {}
 

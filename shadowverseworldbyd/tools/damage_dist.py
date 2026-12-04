@@ -21,6 +21,7 @@
 import io
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -90,7 +91,18 @@ class _Worker:
 
     def __init__(self):
         self.proc = None
+        self.responses = None
         self.lock = threading.Lock()
+
+    @staticmethod
+    def _read_output(proc, responses):
+        try:
+            for line in proc.stdout:
+                responses.put(line)
+        except OSError:
+            pass
+        finally:
+            responses.put(None)
 
     def _start(self):
         jsf = os.path.join(HERE, "extracted", "sim_worker.mjs")
@@ -100,42 +112,43 @@ class _Worker:
             [NODE, jsf], cwd=PKG,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        self.responses = queue.Queue()
+        threading.Thread(target=self._read_output, args=(self.proc, self.responses), daemon=True).start()
         return True
 
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def _stop(self):
+        proc, self.proc = self.proc, None
+        self.responses = None
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+
     def call(self, payload, timeout=20.0):
         with self.lock:
             for attempt in (0, 1):
-                if not self._alive():
-                    # 收尸再拉起
-                    try:
-                        if self.proc is not None:
-                            self.proc.kill()
-                    except Exception:
-                        pass
-                    self.proc = None
-                    if not self._start():
-                        return None
                 try:
+                    if not self._alive():
+                        self._stop()
+                        if not self._start():
+                            return None
                     self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
                     self.proc.stdin.flush()
-                    line = self.proc.stdout.readline()
+                    line = self.responses.get(timeout=timeout)
                     if not line:
                         raise RuntimeError("worker 无输出")
                     data = json.loads(line)
                     if not data.get("ok"):
-                        raise RuntimeError(data.get("error") or "worker 返回失败")
+                        raise ValueError(data.get("error") or "worker 返回失败")
                     return data["result"]
-                except Exception:
-                    try:
-                        if self.proc is not None:
-                            self.proc.kill()
-                    except Exception:
-                        pass
-                    self.proc = None
+                except (OSError, queue.Empty, RuntimeError):
+                    self._stop()
                     if attempt == 1:
                         return None
         return None
@@ -144,197 +157,31 @@ class _Worker:
 _WORKER = _Worker()
 
 
-def run_sim(battle, sims=1200, seed="dist"):
-    """调引擎跑模拟，返回原始结果 JSON"""
-    battle = json.loads(json.dumps(battle))
-    for side in ("player", "opponent"):
-        for f in battle.get(side, {}).get("board", []):
-            f.setdefault("star", 1)
-    # 优先走常驻 worker（省掉 node 启动开销）
-    payload = {"battle": battle, "simulations": sims, "seed": seed}
+def run_sim(battle, sims=1200, seed="dist", *, budget_ms=None, min_sims=None):
+    """Reuse the worker, or use the same protocol in a one-shot process."""
+    payload = {"battle": battle, "simulations": sims, "seed": seed,
+               "budgetMs": budget_ms, "minSimulations": min_sims}
     got = _WORKER.call(payload)
     if got is not None:
         return got
 
-    # worker 不可用 → 退回一次性 subprocess（保证功能不丢）
-    tmp = os.path.join(HERE, "extracted", "_dist_battle.json")
-    os.makedirs(os.path.dirname(tmp), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"battle": battle, "simulations": sims, "seed": seed}, fh, ensure_ascii=False)
-    # 用 node 内联脚本取完整 JSON（不解析文本输出）
-    # 注意：生成的 .mjs 放在 tools/extracted/ 下，所以到 lib/ 要上两级
-    js = f"""
-import fs from 'node:fs'
-const P = await import('../../lib/index.js')
-const p = JSON.parse(fs.readFileSync({json.dumps(tmp)}, 'utf8'))
-const r = P.toolSimulate(p)
-console.log(JSON.stringify({{
-  winRate: r.winRatePercent,
-  damage: r.damage,
-  expected: r.expectedDamage,
-  avgSurvivors: r.avgSurvivors,
-  avgRounds: r.avgRounds,
-  sample: r.sample
-}}))
-"""
-    jsf = os.path.join(HERE, "extracted", "_dist_run.mjs")
-    with open(jsf, "w", encoding="utf-8") as fh:
-        fh.write(js)
-    r = subprocess.run([NODE, jsf], capture_output=True, cwd=PKG,
-                       encoding="utf-8", errors="replace", timeout=45)
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or "")[-800:])
-    return json.loads(r.stdout.strip().splitlines()[-1])
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 按时间预算跑模拟
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _merge(acc, r, n):
-    """
-    把一批( n 次)结果合并进 acc。
-
-    胜率是百分比，按样本数加权；伤害分布本身是计数，直接相加。
-    """
-    if not r:
-        return acc
-    if acc is None:
-        acc = {"sims": 0, "win": 0.0, "loss": 0.0, "draw": 0.0,
-               "damage": {}, "avgRounds": 0.0, "avgSurvivors": {}}
-    acc["sims"] += n
-    total = acc["sims"]
-    w = r.get("winRate") or {}
-    if isinstance(w, dict):
-        for key, field in (("player", "win"), ("opponent", "loss"), ("draw", "draw")):
-            v = float(w.get(key) or 0)
-            acc[field] = (acc[field] * (total - n) + v * n) / total
-    # 伤害分布：计数相加
-    # ⚠️ 引擎返回的是 {toPlayer: {entries:[{value,count}], denominator, truncated}}，
-    #    不是列表。之前按列表遍历导致**一条都没合并进去**，伤害分布永远是空。
-    dmg = r.get("damage") or {}
-    if isinstance(dmg, dict):
-        for side in ("toPlayer", "toOpponent"):
-            block = dmg.get(side)
-            into = acc["damage"].setdefault(side, {})
-            entries = []
-            if isinstance(block, dict):
-                entries = block.get("entries") or []
-            elif isinstance(block, list):
-                entries = block
-            for e in entries:
-                if not isinstance(e, dict):
-                    continue
-                try:
-                    k = int(e.get("value", e.get("damage")))
-                    into[k] = into.get(k, 0) + int(e.get("count") or 0)
-                except Exception:
-                    continue
-    # 平均回合数
-    try:
-        acc["avgRounds"] = ((acc["avgRounds"] * (total - n)) + float(r.get("avgRounds") or 0) * n) / total
-    except Exception:
-        pass
-    # 平均残存
-    sv = r.get("avgSurvivors") or {}
-    if isinstance(sv, dict):
-        for k, v in sv.items():
-            try:
-                acc["avgSurvivors"][k] = ((acc["avgSurvivors"].get(k, 0.0) * (total - n)) + float(v) * n) / total
-            except Exception:
-                pass
-    return acc
-
-
-def _finalize(acc):
-    """把合并后的计数结构转成和 run_sim 一致的形状"""
-    if not acc or acc["sims"] <= 0:
-        return {}
-    out = {
-        "winRatePercent": {"player": round(acc["win"], 2),
-                           "opponent": round(acc["loss"], 2),
-                           "draw": round(acc["draw"], 2)},
-        "winRate": None,
-        "avgRounds": round(acc["avgRounds"], 2),
-        "avgSurvivors": {k: round(v, 2) for k, v in acc["avgSurvivors"].items()},
-        "damage": {},
-        "simulations": acc["sims"],
-    }
-    for side, table in acc["damage"].items():
-        total = sum(table.values()) or 1
-        entries = []
-        cum = 0.0
-        for k, c in sorted(table.items()):
-            p = c / total
-            cum += p
-            entries.append({"value": k, "count": c,
-                            "probability": round(p, 6),
-                            "probabilityPercent": round(p * 100, 2),
-                            "cumulative": round(cum, 6)})
-        # 保持和引擎一致的形状，下游 dist_rows 才认
-        out["damage"][side] = {"entries": entries, "denominator": total,
-                               "truncated": False}
-    total_w = acc["win"] + acc["loss"] + acc["draw"] or 1
-    out["winRate"] = {"player": round(acc["win"] / total_w * 100, 2),
-                      "opponent": round(acc["loss"] / total_w * 100, 2),
-                      "draw": round(acc["draw"] / total_w * 100, 2)}
-    return out
+    worker = os.path.join(HERE, "extracted", "sim_worker.mjs")
+    proc = subprocess.run([NODE, worker], input=json.dumps(payload, ensure_ascii=False) + "\n",
+                          capture_output=True, cwd=PKG, encoding="utf-8", errors="replace", timeout=45,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    lines = proc.stdout.splitlines()
+    if proc.returncode != 0 or not lines:
+        raise RuntimeError((proc.stderr or "worker 无输出")[-800:])
+    response = json.loads(lines[-1])
+    if not response.get("ok"):
+        raise ValueError(response.get("error") or "模拟失败")
+    return response["result"]
 
 
 def run_budgeted(battle, budget_ms=300, min_sims=120, max_sims=30000):
-    """
-    在给定**时间预算**内尽量多跑模拟。
-
-    参数
-      budget_ms : 总时间预算（毫秒）。默认 300；有召唤类谢幕曲时传 1000。
-      min_sims  : 至少跑多少次（太少百分比没有意义）
-      max_sims  : 上限，防止极端情况跑飞
-
-    返回结构与 run_sim 相同（额外带 simulations 字段）。
-    """
-    import random as _random
-    t0 = time.time()
-    acc = None
-    done = 0
-    batch = 150
-    seed_base = _random.randint(1, 10 ** 9)
-
-    while done < max_sims:
-        spent_ms = (time.time() - t0) * 1000.0
-        remain = budget_ms - spent_ms
-        # 已经跑够下限、且预算用完 → 收工
-        if done >= min_sims and remain <= 5:
-            break
-        # 保守增量：每批最多翻倍，且上限 400。
-        # 实测每场模拟成本会随批量增大而上升（连锁/注册表膨胀），
-        # 按线性外推会把预算撑爆（实测 1000ms 预算跑成 16 秒）。
-        if done == 0:
-            n = min(batch, 150)
-        else:
-            per_ms = spent_ms / max(1, done)
-            est = int(remain / per_ms) if per_ms > 0 else batch
-            n = min(est, batch * 2, 400)
-            n = max(40, n)
-        n = min(n, max_sims - done)
-        if n <= 0:
-            break
-        try:
-            r = run_sim(battle, sims=n, seed="b%d" % (seed_base + done))
-        except Exception:
-            break
-        acc = _merge(acc, r, n)
-        done += n
-
-    out = _finalize(acc)
-    if not out:
-        # 一次都没跑成 → 退回固定次数，至少给个结果
-        r = run_sim(battle, sims=min_sims)
-        try:
-            r["simulations"] = min_sims
-        except Exception:
-            pass
-        return r
-    return out
+    """Compile the matchup once and accumulate all trials in the worker."""
+    return run_sim(battle, sims=max_sims, seed=str(time.time_ns()),
+                   budget_ms=budget_ms, min_sims=min_sims)
 
 
 def has_summon_lastword(battle, cards_path=None):

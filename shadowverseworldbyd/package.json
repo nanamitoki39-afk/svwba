@@ -1,5 +1,5 @@
 {
-  "name": "dsh-shadowverse-huanjing",
+  "name": "shadowverseworldbyd",
   "version": "0.1.0",
   "description": "影之诗·影之幻境 DSH 辅助插件：战斗蒙特卡洛模拟引擎（先后手判定 / 关键词 / 伤害分布 / 贝叶斯融合），以 DSH 工具与本地 HTTP 路由两种方式暴露",
   "keywords": [

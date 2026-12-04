@@ -22,7 +22,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CARDS = os.path.join(HERE, "..", "dsh-shadowverse-huanjing", "lib",
+CARDS = os.path.join(HERE, "..", "shadowverseworldbyd", "lib",
                      "knowledge", "cards.json")
 BOARDS_LOG = os.path.join(HERE, "logs", "final_boards.jsonl")
 

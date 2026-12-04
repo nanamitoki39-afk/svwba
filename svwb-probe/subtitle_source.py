@@ -92,8 +92,7 @@ def set_enabled(enabled, parent=None):
 
 
 def build_panel(parent, font, bg="#171c25", fg="#efe9dc", dim="#9aa7a0",
-                gold="#c9a86a", green="#6fbf73", source=None):
-    data = load_source() if source is None else source
+                gold="#c9a86a"):
     panel = tk.Frame(parent, bg=bg)
     panel.pack(fill="x", padx=12, pady=4)
     heading = tk.Frame(panel, bg=bg)
@@ -125,21 +124,24 @@ def build_panel(parent, font, bg="#171c25", fg="#efe9dc", dim="#9aa7a0",
     toggle.configure(command=toggle_caption)
     toggle.bind("<Destroy>", cleanup, add="+")
     refresh()
+    tk.Label(panel, text="默认位置为屏幕高度 75% · 中文在上，日文较小",
+             bg=bg, fg=dim, font=font, anchor="w").pack(fill="x", padx=10, pady=(1, 3))
+    return panel
+
+
+def build_attribution(panel, font, bg, dim, gold, green):
+    data = load_source()
     authorized = data.get("authorization_status") == "authorized"
     authorization = "已授权" if authorized else "授权状态未设置"
     if authorized and data.get("pack_translation_sources"):
         authorization = "原字幕来源已授权"
-    tk.Label(heading, text=authorization,
-             bg=bg, fg=green if authorized else dim, font=font).pack(side="right",
-                                                                   padx=(0, 8))
-    details = []
+    details = [(authorization, green if authorized else dim)]
     author = data.get("author")
     label = "台词翻译来源：B站 UP 主「%s」" % author if author else "台词翻译来源：待设置"
     details.append((label, gold))
     for pack in data.get("pack_translation_sources", []):
         if isinstance(pack, dict) and pack.get("pack") and pack.get("author"):
             details.append((f"《{pack['pack']}》卡包翻译来源 · B站 UP 主「{pack['author']}」", gold))
-    details.append(("默认位置为屏幕高度 75% · 中文在上，日文较小", dim))
     labels = []
     for text, color in details:
         label = tk.Label(panel, text=text, bg=bg, fg=color, font=font,
@@ -154,4 +156,3 @@ def build_panel(parent, font, bg="#171c25", fg="#efe9dc", dim="#9aa7a0",
                 label.configure(wraplength=width)
 
     panel.bind("<Configure>", fit_text, add="+")
-    return panel

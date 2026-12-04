@@ -114,7 +114,7 @@ def _num(v, default=None):
 # 否则填「混合随从」。种族只有五种，卡名→种族从 knowledge/cards.json 查，
 # 查不到就跳过（不当成中立）。
 CARDS_JSON = os.path.normpath(os.path.join(
-    HERE, "..", "dsh-shadowverse-huanjing", "lib", "knowledge", "cards.json"))
+    HERE, "..", "shadowverseworldbyd", "lib", "knowledge", "cards.json"))
 NEUTRAL_TRIBE = "中立"
 # 多个种族同时 ≥3 且数量相同时的优先级（按用户要求）
 TRIBE_PRIORITY = ("精灵", "皇家护卫", "梦魇", "龙族")

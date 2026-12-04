@@ -79,12 +79,12 @@ def load(path=None, *, legacy_path=None):
 
 
 @contextmanager
-def _edit(path):
+def _edit(path, *, wait=True):
     path = Path(path or PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _LOCK, path.with_suffix('.json.lock').open('a+b') as lock:
         lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
         try:
             data = load(path)
             previous = json.dumps(data, ensure_ascii=False)
@@ -130,7 +130,7 @@ def save(name, cards, *, craft=None, format_id=None, use=False, detected=False, 
     if not name or not cards or any(not 0 < card < 1 << 30 for card in cards):
         raise ValueError('卡组名或牌表无效')
     wanted = Counter(cards)
-    with _edit(path) as data:
+    with _edit(path, wait=not from_game) as data:
         deck = next((item for item in data['decks'] if item['name'] == name
                      and Counter(map(int, item['cards'])) == wanted), None)
         if deck is None:

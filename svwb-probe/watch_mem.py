@@ -29,7 +29,7 @@ from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
-TOOLS = os.path.join(PKG, "dsh-shadowverse-huanjing", "tools")
+TOOLS = os.path.join(PKG, "shadowverseworldbyd", "tools")
 sys.path.insert(0, HERE)
 sys.path.insert(0, TOOLS)
 
@@ -178,7 +178,7 @@ def _cards_by_name():
     import json as _json
     _CARDS_BY_NAME = {}
     try:
-        p = os.path.join(os.path.dirname(HERE), "dsh-shadowverse-huanjing",
+        p = os.path.join(os.path.dirname(HERE), "shadowverseworldbyd",
                          "lib", "knowledge", "cards.json")
         with io.open(p, encoding="utf-8") as fh:
             db = _json.load(fh)
@@ -493,8 +493,13 @@ def leader_effects_for_feed():
       合并交给面板自己做。
     """
     out = []
+    claimed_ids = {e.get("baseCardId") for e in _LEADER_EFFECTS
+                   if (e.get("side") or "player") == "player"
+                   and str(e.get("source") or "").startswith("光环卡号")}
     for e in _LEADER_EFFECTS:
         if (e.get("side") or "player") != "player":
+            continue
+        if e.get("baseCardId") in claimed_ids and not str(e.get("source") or "").startswith("光环卡号"):
             continue
         out.append(e)
     return out
@@ -974,77 +979,57 @@ def _special_aura_map():
     return m
 
 
-def _claimed_auras(h, me):
-    """
-    直接读玩家的 SpecialCardList（被认领的光环）——**不依赖来源牌是否还活着**。
-    这样"先拿光环、后开插件"也能显示（用户要求）。
-    """
-    out = []
-    try:
-        obj = int(me.get("obj"), 16)
-        ids = RW.read_special_cards(h, obj)
-        if not ids:
-            return out
-        m = _special_aura_map()
-        byname = _cards_by_name()
-        # 用户 2026-10-18：**同一个光环卡号**造成的数值变化写在一条里。
-        #   （卡号是共享的：60000040 = 涸绝+猛犸象，60000030 = 虫风花/辛西亚/阿丽雅）
-        from collections import Counter as _Counter
-        cnt = _Counter(int(x) for x in ids)
-        for cid, times in cnt.items():
-            names = m.get(cid) or []
-            # 共享卡号（60000040 = 涸绝 + 猛犸象）不能直接把候选数值相加，
-            # 用"我方这局见过哪些来源牌"来挑：只保留见过的候选（唯一就选中）。
-            try:
-                _seen = _seen_names.get("player") or {}
-                _hit = [n for n in names if _seen.get(n)]
-                if len(_hit) == 1:
-                    names = _hit
-            except Exception:
-                pass
-            # 用户 2026-10-18：**先乘算再加算** ——
-            #   同一张卡的效果发动过几次就 ×几次；同一个卡号的条目最后加在一起。
-            if not names:
+def _claimed_auras(h, player):
+    """Resolve each observed aura ID without picking an arbitrary source card."""
+    obj = player.get("obj")
+    if not obj:
+        return []
+    side = "opponent" if player.get("side") == "对方" else "player"
+    sources = _special_aura_map()
+    ids = RW.read_special_cards(h, int(obj, 16), allowed_ids=sources)
+    if not ids:
+        return []
+    cards = _cards_by_name()
+    result = []
+    for cid, times in Counter(ids).items():
+        variants = []
+        for name in sources.get(cid, ()):
+            card = cards.get(name)
+            if not card:
                 continue
-            # 共享卡号：用「这局实际见过的来源」挑；多个都见过就按「加算」合并。
-            # 只挑**一个**来源（共享卡号不能把所有候选都算上，否则数值会翻倍）。
-            #   优先「入场即认领（when_play）」的候选 —— 入场曲光环会在牌在场时发动；
-            #   其次挑这局见过的；都没有就用第一个。
-            _pick = None
-            _defs = {}
-            for n in names:
-                cd = byname.get(n) or {}
-                _timings = [x.get("timing") for x in (cd.get("skills") or [])
-                            if x.get("action") == "claim_aura"]
-                _defs[n] = _timings
-            _seen = {}
-            try:
-                _seen = _seen_names.get("player") or {}
-            except Exception:
-                pass
-            _play = [n for n in names if "when_play" in (_defs.get(n) or [])]
-            _seen_play = [n for n in _play if _seen.get(n)]
-            _seen_any = [n for n in names if _seen.get(n)]
-            _pick = ((_seen_play or _play or _seen_any or names) or [None])[0]
-            items = []
-            if _pick:
-                cd = byname.get(_pick)
-                if cd:
-                    items.append(_aura_item("player", _pick, cd, "claim_aura",
-                                            int(me.get("grade") or 0)))
-            if not items:
-                continue
-            item = dict(items[0])
-            # 先乘算（发动次数）再加算（同卡号各来源）
-            item["atk"] = int(item["atk"]) * int(times)
-            item["hp"] = int(item["hp"]) * int(times)
-            item["source"] = "光环卡号 %d ×%d" % (cid, times)
-            item["cond"] = dict(item.get("cond") or {},
-                                atk=item["atk"], hp=item["hp"])
-            out.append(item)
-    except Exception:
-        pass
-    return out
+            text = card.get("text")
+            forms = text.values() if isinstance(text, dict) else [text]
+            for form in forms:
+                if not form:
+                    continue
+                desc, atk, hp = _aura_desc(dict(card, text=form))
+                if atk or hp:
+                    variants.append((desc, atk, hp))
+        if not variants:
+            continue
+        descriptions, attacks, health = map(set, zip(*variants))
+        if len(descriptions) == 1:
+            desc = descriptions.pop()
+            atk, hp = min(attacks) * times, min(health) * times
+            cond = dict(_aura_condition(desc), atk=atk, hp=hp)
+            uncertain = len(attacks) > 1 or len(health) > 1
+        else:
+            desc, atk, hp, cond, uncertain = "光环条件待确认", 0, 0, None, True
+        note = "（最低加成）" if uncertain else ""
+        result.append(dict(side=side, source=f"光环卡号 {cid} ×{times}{note}", baseCardId=str(cid),
+                           desc=desc, atk=atk, hp=hp, cond=cond, uncertain=uncertain,
+                           round=int(player.get("grade") or 0)))
+    return result
+
+
+def prediction_auras(h, player):
+    """Read the current opponent. The accumulated panel also contains previous opponents."""
+    claimed = _claimed_auras(h, player)
+    if not claimed and player.get("side") == "我方":
+        claimed = [e for e in _LEADER_EFFECTS if (e.get("side") or "player") == "player"
+                   and str(e.get("source") or "").startswith("光环卡号")]
+    return [dict(e.get("cond") or {}, baseCardId=e.get("baseCardId"), uncertain=e.get("uncertain", False))
+            for e in claimed]
 
 
 def _minion_buff_entries():
@@ -1109,20 +1094,11 @@ def _feed_write(payload):
 
 
 def _publish_leader_effects_on_feed():
-    """
-    把当前光环列表补写进 overlay.json 的 `leaderEffects`。
-
-    为什么单独一步：战斗结果由 SIM.feed_overlay() 写（一个完整 payload），
-    里面没有光环字段；这里有，但**不能**整个文件重写 —— 那会把这个时间窗里
-    别的东西（阶段切换 / 新一局信号）覆盖掉。
-
-    走 `FEED.update()`：读-改-写整体原子替换，只动 `leaderEffects`。
-    旧实现是 `open(fp,"w")` 直接写回，既可能被面板读到半截，
-    失败时又只有 `except Exception: pass`（没有任何痕迹）。
-    """
+    """Refresh effects during a fight while keeping its published prediction."""
     return FEED.update({"leaderEffects": leader_effects_for_feed(),
                         "specialEffects": _special_effects_for_feed(),
-                        "evolveCount": int(_BSTAT["evolved"])})
+                        "evolveCount": int(_BSTAT["evolved"]),
+                        "updatedAt": time.strftime("%H:%M:%S")})
 
 
 def _leader_store_path():
@@ -1184,7 +1160,7 @@ def _aura_names():
     import json as _json
     _AURA_NAMES = {}
     try:
-        p = os.path.join(os.path.dirname(HERE), "dsh-shadowverse-huanjing",
+        p = os.path.join(os.path.dirname(HERE), "shadowverseworldbyd",
                          "lib", "knowledge", "auras.json")
         with io.open(p, encoding="utf-8") as fh:
             _AURA_NAMES = _json.load(fh)
@@ -1360,6 +1336,9 @@ def _aura_item(side, name, card, timing, rnd):
     _aura_parse_check(card, timing, effect_text, atk, hp)
     return {
         "side": side, "source": name,
+        "baseCardId": next((str(aid) for s in (card.get("skills") or [])
+                            if s.get("action") == "claim_aura"
+                            and (aid := _parse_opt(s.get("option")).get("base_card_id"))), None),
         "desc": effect_text, "auraName": aname,
         "round": rnd,
         "cond": dict(_aura_condition(effect_text), atk=atk, hp=hp),
@@ -1499,14 +1478,16 @@ def merge_leader_effects(new_items):
     _claimed = [e for e in (new_items or [])
                 if str(e.get("source") or "").startswith("光环卡号")]
     if _claimed:
+        _claimed_sides = {e.get("side") or "player" for e in _claimed}
         _LEADER_EFFECTS = [e for e in _LEADER_EFFECTS
-                           if not str(e.get("source") or "").startswith("光环卡号")]
+                           if not (str(e.get("source") or "").startswith("光环卡号")
+                                   and (e.get("side") or "player") in _claimed_sides)]
         new_items = [e for e in (new_items or [])
                      if not str(e.get("source") or "").startswith("光环卡号")]
     for e in _claimed + list(new_items or []):
-        key = (e.get("desc") or e.get("name"), e.get("source"),
+        key = (e.get("side") or "player", e.get("desc") or e.get("name"), e.get("source"),
                int(e.get("atk") or 0), int(e.get("hp") or 0))
-        if not any((x.get("desc") or x.get("name"), x.get("source"),
+        if not any((x.get("side") or "player", x.get("desc") or x.get("name"), x.get("source"),
                     int(x.get("atk") or 0), int(x.get("hp") or 0)) == key
                    for x in _LEADER_EFFECTS):
             _LEADER_EFFECTS.append(dict(e))
@@ -1642,6 +1623,8 @@ def read_once(h, cards_db, cache_only=False):
                      "board": board_of(op)},
     }
     _battle_stats_update(snap, h)
+    battle["player"]["auras"] = prediction_auras(h, me)
+    battle["opponent"]["auras"] = prediction_auras(h, op)
     return battle, snap
 
 
@@ -1842,6 +1825,8 @@ def main():
                     if not has_result[0]:
                         # 开战了但还没算出来 → 显示"读取中"
                         _feed_write({"phase": "battle", "win": None})
+                    else:
+                        _publish_leader_effects_on_feed()
                 elif (cur_phase == "operate"
                       or (cur_phase and "operate" in str(cur_phase))):
                     # 运营阶段：**不显示胜率**
@@ -2191,7 +2176,11 @@ def main():
             draw = int(round(wr.get("draw") or 0))
         else:
             win = int(round(wr or 0)); loss, draw = 100 - win, 0
-        res = {"win": win, "loss": loss, "draw": draw, "damageDist": {}, "detail": ""}
+        estimated_aura = any(a.get("uncertain") for side in ("player", "opponent")
+                             for a in battle[side].get("auras", []))
+        res = {"win": win, "loss": loss, "draw": draw, "damageDist": {},
+               "detail": "部分光环数值待确认，按已知最低加成模拟" if estimated_aura else "",
+               "auraEstimate": estimated_aura}
         dmg = raw.get("damage") or {}
         if isinstance(dmg, dict):
             for key in ("toOpponent", "toPlayer"):
@@ -2218,16 +2207,7 @@ def main():
                 _lo, _hi = _rows[0]["damage"], _rows[-1]["damage"]
                 emit(f"              （范围 {_lo}~{_hi} 点）")
         SIM.render(battle, res)
-        SIM.feed_overlay(res)
-        # 战斗结果由 SIM 写入，**没有带光环列表** → 这里补上，
-        # 否则光环面板会因为「暂无我方效果」而一直隐藏。
-        # ⚠️ 必须走 FEED.update()（原子读-改-写）：旧实现是 open(fp,"w") 直接写回，
-        #    读者可能读到半截 JSON；而且失败时是 `pass`，一条痕迹都不留。
-        try:
-            _publish_leader_effects_on_feed()
-        except Exception as _e:
-            emit(f"  （光环写入悬浮层失败：{_e}）")
-        has_result[0] = True
+        has_result[0] = bool(SIM.feed_overlay(res, writer=_feed_write))
         # 记下这一场的预测与战前血量，等下一次读取时用实际掉血核对
         try:
             _rows0 = ((res or {}).get("damageDist") or {}).get("toPlayer") or []

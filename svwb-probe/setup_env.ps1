@@ -45,8 +45,11 @@ $LogDir   = Join-Path $Probe 'logs'
 $LogFile  = Join-Path $LogDir '环境检查.log'
 $MissingDepsPath = Join-Path $LogDir '依赖缺失.txt'
 $NodeDir  = Join-Path $Probe 'node'                # 随包 node（zip 解压到这里）
+$OfflineDir = Join-Path $Root '离线依赖'
+$WheelDir = Join-Path $OfflineDir 'wheels'
 
 $NodeZipVersion = 'v20.18.0'
+$NodeZipSha256 = 'f5cea43414cc33024bbe5867f208d1c9c915d6a38e92abeee07ed9e563662297'
 $PyInstallerUrl = 'https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.exe'
 # 国内镜像（实测：本机 nodejs.org 直接超时拿不到一个字节，npmmirror 秒开）。
 # 顺序：官网 → 镜像；每个都设了超时，卡住不会无限等。
@@ -54,7 +57,7 @@ $PyMirrorUrl = 'https://mirrors.huaweicloud.com/python/3.12.7/python-3.12.7-amd6
 $NodeZipMirror = 'https://npmmirror.com/mirrors/node'
 $DepsCheck = Join-Path $Probe 'deps_check.py'
 # Explicit repair invalidates the fast-launch cache before installing dependencies.
-if ($Force -or $RepairFrida) {
+if (($Force -or $RepairFrida) -and -not $Check) {
     Remove-Item -LiteralPath (Join-Path $Probe '.startup-ready.json') -Force -ErrorAction SilentlyContinue
 }
 
@@ -106,17 +109,37 @@ function URLOrder($primary, $mirror) {
     return @($primary, $mirror)
 }
 
-function Download($urls, $out) {
+function Test-DownloadFile($path, $kind) {
+    try {
+        $file = [IO.File]::OpenRead($path)
+        try {
+            if ($file.Length -lt 4) { return $false }
+            $first = $file.ReadByte()
+            $second = $file.ReadByte()
+            if ($kind -eq 'exe' -and ($first -ne 77 -or $second -ne 90)) { return $false }
+            if ($kind -eq 'zip' -and ($first -ne 80 -or $second -ne 75)) { return $false }
+        } finally {
+            $file.Dispose()
+        }
+        if ($kind -eq 'zip') {
+            return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $NodeZipSha256
+        }
+        $sig = Get-AuthenticodeSignature -LiteralPath $path
+        return ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Python Software Foundation')
+    } catch { return $false }
+}
+
+function Download($urls, $out, $kind) {
     # $urls：按顺序尝试（中文系统：镜像 → 官网；其它：官网 → 镜像）。
     # ⚠️ 优先用 **curl.exe**（Win10 1803+ 自带）：
     #    Invoke-WebRequest 的 -TimeoutSec 在"连上了但一个字节都收不到"时不生效，
     #    实测卡了 15 分钟还没返回；curl 的 --connect-timeout 能立刻失败切镜像。
-    $curl = $null
-    $cc = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($cc) { $curl = $cc.Source }
-    if (-not $curl) {
-        $cc = Get-Command curl -ErrorAction SilentlyContinue
-        if ($cc -and $cc.CommandType -eq 'Application') { $curl = $cc.Source }
+    $curl = (Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    $local = Join-Path $OfflineDir ([IO.Path]::GetFileName($out))
+    if (Test-DownloadFile $local $kind) {
+        Copy-Item -LiteralPath $local -Destination $out -Force
+        Log ("使用本地安装包：{0}" -f $local)
+        return $true
     }
     foreach ($u in $urls) {
         $maxTime = 600
@@ -124,7 +147,8 @@ function Download($urls, $out) {
         Say ("    下载（最多 {0}s）：{1}" -f $maxTime, $u) 'DarkGray'
         Say '      （约 25~30MB，网慢的话要 1~2 分钟，请等它跑完）' 'DarkGray'
         Log ("下载 {0} -> {1}（最多 {2}s）" -f $u, $out, $maxTime)
-        if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+        $partial = Join-Path ([IO.Path]::GetDirectoryName($out)) ('download-' + [IO.Path]::GetFileName($out))
+        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
         $okUrl = $false
         if ($curl) {
             # ⚠️ 脚本顶部是 $ErrorActionPreference='Stop'，而原生程序写 stderr 在 PS 5.1 里
@@ -134,30 +158,38 @@ function Download($urls, $out) {
             $ErrorActionPreference = 'SilentlyContinue'
             try {
                 & $curl -L --silent --show-error --fail --connect-timeout 15 `
-                    --max-time $maxTime -o $out $u 2>$null | Out-Null
+                    --max-time $maxTime -o $partial $u 2>$null | Out-Null
                 $rc = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevEAP
             }
-            if ($rc -eq 0) {
-                $okUrl = $true
-            } else {
+            $okUrl = $rc -eq 0 -and (Test-DownloadFile $partial $kind)
+            if (-not $okUrl) {
                 Say ("    这个地址不行（curl 退出码 {0}）" -f $rc) 'Yellow'
                 Log ("下载失败：curl 退出码 {0}，地址 {1}" -f $rc, $u)
             }
-        } else {
+        }
+        if (-not $okUrl -and (-not $curl -or $rc -in @(5,6,7,35,60))) {
+            $client = $null
             try {
-                Invoke-WebRequest -Uri $u -OutFile $out -UseBasicParsing -TimeoutSec $maxTime
-                $okUrl = $true
+                Add-Type -AssemblyName System.Net.Http
+                $client = New-Object System.Net.Http.HttpClient
+                $client.Timeout = [TimeSpan]::FromSeconds([Math]::Min(90, $maxTime))
+                $bytes = $client.GetByteArrayAsync($u).GetAwaiter().GetResult()
+                [IO.File]::WriteAllBytes($partial, $bytes)
+                $okUrl = Test-DownloadFile $partial $kind
             } catch {
-                Say ("    这个地址不行：{0}" -f $_.Exception.Message) 'Yellow'
                 Log ("下载失败：{0}" -f $_.Exception.Message)
+            } finally {
+                if ($client) { $client.Dispose() }
             }
         }
-        if ($okUrl -and (Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) {
+        if ($okUrl) {
+            Move-Item -LiteralPath $partial -Destination $out -Force
             Say '    下载完成' 'Green'
             return $true
         }
+        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
     }
     return $false
 }
@@ -297,7 +329,8 @@ function Install-Python {
     Log 'Python 缺失，开始自动安装'
     # ① 先试 winget（有就用，装的是官方包）
     $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if ($winget) {
+    $installerName = [IO.Path]::GetFileName($PyInstallerUrl)
+    if ($winget -and -not (Test-DownloadFile (Join-Path $OfflineDir $installerName) 'exe')) {
         Say '  ① 用 winget 安装 Python 3.12（可能会弹一次权限确认）……' 'Cyan'
         foreach ($id in @('Python.Python.3.12', 'Python.Python.3.11')) {
             try {
@@ -310,8 +343,10 @@ function Install-Python {
     }
     # ② 官方安装包（按用户安装，不需要管理员）
     Say '  ② 用 Python 官网安装包（按当前用户安装，不需要管理员）……' 'Cyan'
-    $out = Join-Path $env:TEMP 'python-setup.exe'
-    if (Download (URLOrder $PyInstallerUrl $PyMirrorUrl) $out) {
+    $tempDir = Join-Path $env:TEMP ('svwb-python-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir | Out-Null
+    $out = Join-Path $tempDir $installerName
+    if (Download (URLOrder $PyInstallerUrl $PyMirrorUrl) $out 'exe') {
         try {
             $p = Start-Process -FilePath $out -Wait -PassThru -ArgumentList @(
                 '/quiet', 'InstallAllUsers=0', 'PrependPath=1',
@@ -321,6 +356,8 @@ function Install-Python {
             Log ("Python 安装失败：{0}" -f $_.Exception.Message)
         }
     }
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tempDir -Force -ErrorAction SilentlyContinue
     return (Find-Python)
 }
 
@@ -375,27 +412,38 @@ function Install-Node {
     #    官网在国内经常直接超时（实测 12 秒拿不到一个字节），所以带 npmmirror 镜像
     $zipUrl = "https://nodejs.org/dist/$NodeZipVersion/node-$NodeZipVersion-win-x64.zip"
     $zipMirror = "$NodeZipMirror/$NodeZipVersion/node-$NodeZipVersion-win-x64.zip"
-    $zip = Join-Path $env:TEMP ("node-{0}-win-x64.zip" -f $NodeZipVersion)
-    if (Download (URLOrder $zipUrl $zipMirror) $zip) {
-        $tmp = Join-Path $env:TEMP ('node-unzip-' + [guid]::NewGuid().ToString('N'))
+    $tempDir = Join-Path $env:TEMP ('svwb-node-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir | Out-Null
+    $zip = Join-Path $tempDir ("node-{0}-win-x64.zip" -f $NodeZipVersion)
+    if (Download (URLOrder $zipUrl $zipMirror) $zip 'zip') {
         try {
             Say '    解压……' 'DarkGray'
-            Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-            $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
-            if ($inner) {
-                if (Test-Path -LiteralPath $NodeDir) { Remove-Item -LiteralPath $NodeDir -Recurse -Force }
-                Move-Item -LiteralPath $inner.FullName -Destination $NodeDir -Force
-                Log ("Node 已解压到 {0}" -f $NodeDir)
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                foreach ($name in @('node.exe', 'LICENSE')) {
+                    $entry = $archive.GetEntry("node-$NodeZipVersion-win-x64/$name")
+                    if (-not $entry -or $entry.Length -le 0) { throw 'Node 压缩包内容不符' }
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $tempDir $name), $true)
+                }
+            } finally {
+                $archive.Dispose()
             }
+            $nodeExe = Join-Path $tempDir 'node.exe'
+            if ((Get-NodeVersion $nodeExe) -ne $NodeZipVersion) { throw 'Node 压缩包内容不符' }
+            New-Item -ItemType Directory -Path $NodeDir -Force | Out-Null
+            Copy-Item -LiteralPath $nodeExe, (Join-Path $tempDir 'LICENSE') -Destination $NodeDir -Force
+            Log ("Node 已解压到 {0}" -f $NodeDir)
         } catch {
             Log ("解压 Node 失败：{0}" -f $_.Exception.Message)
         } finally {
-            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $zip, (Join-Path $tempDir 'node.exe'), (Join-Path $tempDir 'LICENSE') -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tempDir -Force -ErrorAction SilentlyContinue
         }
         $n = Find-Node
         if ($n) { return $n }
     }
+    Remove-Item -LiteralPath $tempDir -Force -ErrorAction SilentlyContinue
     # ② 退而求其次：winget
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     if ($winget) {
@@ -435,12 +483,14 @@ function Get-MissingDeps($py, [string[]]$extra) {
     if ($extra) { $a += $extra }
     foreach ($d in $Deps) { $a += $d.mod }
     $out = ''
+    $status = $null
     try {
         $out = (& $py.exe @a 2>$null) -join ' '
+        $status = $LASTEXITCODE
     } catch {
         $out = ''
     }
-    if ($LASTEXITCODE -eq 0) { return @() }
+    if ($status -eq 0) { return @() }
     # 只认 $Deps 里声明的模块名。第三方库 import 时打印到 stdout 的日志
     # （例如 live2d-py >= 1.1.1 的 native "[I] Crash Handler installed"）
     # 不能被当成"缺失的模块"，否则会去 pip 安装不存在的包、每次都白忙。
@@ -458,21 +508,39 @@ function Get-MissingDeps($py, [string[]]$extra) {
     return $names
 }
 
-function Install-Pip($py, [string[]]$pkgs, [switch]$Mirror) {
+function Ensure-Pip($py) {
+    $args2 = @($py.pre | Where-Object { $_ })
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $py.exe @args2 -m pip --version 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        Say '  当前 Python 缺少 pip，尝试从 Python 自带组件恢复……' 'Yellow'
+        & $py.exe @args2 -m ensurepip --upgrade 2>&1 | ForEach-Object { Log $_.ToString() }
+        & $py.exe @args2 -m pip --version 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        Log ("恢复 pip 失败：{0}" -f $_.Exception.Message)
+        return $false
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+}
+
+function Install-Pip($py, [string[]]$pkgs, [string]$source, [switch]$Reinstall) {
     if (-not $pkgs -or $pkgs.Count -eq 0) { return }
     $a = @()
     if ($py.pre) { $a += $py.pre }
     # --no-cache-dir：pip 的 HTTP 缓存偶尔会留下半截包，表现为 install 卡住
     # 十分钟没有任何输出（实测 live2d-py）；每次重下更稳，也避免缓存目录权限问题。
     # --timeout/--retries：国内直连 PyPI 卡住时尽快失败，好切清华镜像。
-    $a += @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
-            '--no-cache-dir', '--prefer-binary', '--timeout', '30', '--retries', '1')
-    if ($pkgs -contains $PygameDep.pkg) { $a += '--only-binary=:all:' }
-    if ($RepairFrida -and $pkgs -contains 'frida==17.26.2') { $a += '--force-reinstall' }
-    if ($Mirror) {
-        $a += @('--index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple')
+    $a += @('-m', 'pip', '--isolated', 'install', '--disable-pip-version-check', '--no-input',
+            '--no-cache-dir', '--only-binary=:all:', '--timeout', '15', '--retries', '0')
+    if ($Reinstall -or ($RepairFrida -and $pkgs -contains 'frida==17.26.2')) { $a += '--force-reinstall' }
+    if ($source -eq 'local') {
+        $a += @('--no-index', '--find-links', $WheelDir)
     } else {
-        $a += @('--index-url', 'https://pypi.org/simple')
+        $a += @('--index-url', $source)
     }
     $a += $pkgs
     $previousPreference = $ErrorActionPreference
@@ -515,12 +583,11 @@ function Ensure-PyDeps($py) {
         return $true
     }
 
-    $pkgs = @()
-    foreach ($m in $missing) {
-        $d = $Deps | Where-Object { $_.mod -eq $m } | Select-Object -First 1
-        if ($d) { $pkgs += $d.pkg }
+    if (-not (Ensure-Pip $py)) {
+        Say '  当前 Python 无法恢复 pip。请用完整的 CPython 安装包修复 Python，再运行「修复环境.bat」。' 'Red'
+        return $false
     }
-    Say ("  缺依赖库：{0}，开始安装……" -f ($pkgs -join ' / ')) 'Yellow'
+    Say ("  缺依赖库：{0}，开始安装……" -f ($missing -join ' / ')) 'Yellow'
     Log ("缺依赖：{0}" -f ($missing -join ','))
 
     # 中文系统优先走清华镜像：frida 的 wheel 约 61MB，直连 PyPI 在国内容易
@@ -528,40 +595,34 @@ function Ensure-PyDeps($py) {
     $mirrorFirst = $false
     try { $mirrorFirst = (Get-Culture).Name -like 'zh-*' } catch { }
 
-    # 逐个安装：pip 一次性解析全部包时，在部分网络/缓存环境下会卡住
-    # （实测 live2d-py 与其它包一起装时 10 分钟没有任何输出）。逐个装
-    # 还能让某个包失败不拖累其它包。
-    foreach ($pkg in $pkgs) {
-        Say ("    安装 {0}……" -f $pkg) 'DarkGray'
-        if ($pkg -like 'frida*') {
-            Say '    frida 安装包约 61MB，首次安装通常 1~3 分钟，请不要关闭窗口……' 'Yellow'
-        }
-        if ($mirrorFirst) {
-            Install-Pip $py @($pkg) -Mirror
-        } else {
-            Install-Pip $py @($pkg)
-        }
+    $index = 'https://pypi.org/simple'
+    $mirror = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+    $sources = @()
+    if (Get-ChildItem -LiteralPath $WheelDir -Filter '*.whl' -File -ErrorAction SilentlyContinue) {
+        $sources += 'local'
     }
-    $missing = @(Get-MissingDeps $py @())
-
-    # 第二次：换另一个源逐个重试；某个包失败不会拖累其它包。
-    if ($missing.Count -gt 0) {
-        if ($mirrorFirst) {
-            Say '    镜像源没有装全，换官方源逐个重试……' 'Cyan'
-        } else {
-            Say '    官方源没有装全，换清华镜像逐个重试……' 'Cyan'
-        }
-        Log ("第一轮后仍缺：{0}" -f ($missing -join ','))
+    if ($mirrorFirst) { $sources += @($mirror, $index) }
+    else { $sources += @($index, $mirror) }
+    foreach ($source in $sources) {
         foreach ($m in $missing) {
             $d = $Deps | Where-Object { $_.mod -eq $m } | Select-Object -First 1
             if (-not $d) { continue }
-            if ($mirrorFirst) {
-                Install-Pip $py @($d.pkg)
-            } else {
-                Install-Pip $py @($d.pkg) -Mirror
-            }
+            Say ("    安装 {0}（{1}）……" -f $d.pkg, $source) 'DarkGray'
+            Install-Pip $py @($d.pkg) $source -Reinstall:($source -eq $sources[-1])
         }
         $missing = @(Get-MissingDeps $py @())
+        if ($missing.Count -eq 0) { break }
+    }
+    if ($missing -contains 'pygame') {
+        $alternate = if ($PygameDep.pkg -eq 'pygame') { 'pygame-ce' } else { 'pygame' }
+        foreach ($source in $sources) {
+            Say ("    改用兼容包 {0}（{1}）……" -f $alternate, $source) 'Cyan'
+            Install-Pip $py @($alternate) $source -Reinstall
+            if (Test-PyModule $py 'pygame') {
+                $missing = @($missing | Where-Object { $_ -ne 'pygame' })
+                break
+            }
+        }
     }
     if ($missing.Count -eq 0) {
         Remove-Item -LiteralPath $MissingDepsPath -ErrorAction SilentlyContinue
@@ -632,9 +693,9 @@ Test-SupportedOS
 
 $pairRequested = $Force -or $RepairFrida
 $pairReport = Join-Path $Root 'Frida配对说明.txt'
-if ($pairRequested) {
+if ($pairRequested -and -not $Check) {
     $osArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    @("影之诗助手 v1.1.5 · Frida 配对说明", "Windows：$([Environment]::OSVersion.VersionString)；架构：$osArch",
+    @("影之诗助手 · Frida 配对说明", "Windows：$([Environment]::OSVersion.VersionString)；架构：$osArch",
       "尚未完成 Python 检查。若自动安装失败，请在支持 x64 的 Windows 上安装 CPython 3.12 (64-bit)。",
       "下载：https://www.python.org/downloads/windows/", "装好后再次双击「修复环境.bat」。") |
         Set-Content -LiteralPath $pairReport -Encoding UTF8
@@ -653,12 +714,13 @@ if ([version]$py.version -ge [version]'3.14') {
     $PygameDep.pkg = 'pygame-ce'
 }
 
-if ($pairRequested) {
+if ($pairRequested -and -not $Check) {
+    $null = Ensure-Pip $py
     $a = @($py.pre | Where-Object { $_ }) + @('-X','utf8',(Join-Path $Probe 'frida_pair.py'))
     & $py.exe @a
     $rc = $LASTEXITCODE
     Say ("Frida 检查说明已保存：{0}" -f $pairReport) 'Cyan'
-    if ($rc -ne 0) { exit $rc }
+    if ($rc -ne 0) { Log '离线 Frida 配对未完成，继续尝试依赖安装源。' }
     Save-PythonPath $py
 }
 $node = Find-Node
@@ -690,7 +752,7 @@ if ($Check) {
 }
 
 if (-not (Ensure-PyDeps $py)) {
-    if (@(Get-MissingDeps $py @()) -contains "frida") { Fatal 5 "Frida 在线安装失败。请双击同目录的「修复环境.bat」，按生成的 Frida配对说明.txt 操作。" }
+    if (@(Get-MissingDeps $py @()) -contains "frida") { Fatal 5 "Frida 安装失败。可将适用的 Windows x64 wheel 放入「离线依赖\wheels」后运行修复，或按 Frida配对说明.txt 使用配对安装包。" }
     Fatal 4 ("依赖库没装好。请手动执行：`n  `"{0}`" -m pip install pillow numpy frida {1} PyOpenGL live2d-py requests edge-tts" -f $py.exe, $PygameDep.pkg)
 }
 if (-not (Test-FridaLocal $py)) {

@@ -36,6 +36,13 @@ POLL_ACTIVE_MS = 15
 POLL_IDLE_MS = 100
 _OPEN = [None]
 
+CARD_DISPLAY_FIELDS = (
+    "in_battle", "deck_source", "deck_name", "rows", "deckCount", "remaining",
+    "handReady", "mulliganDone", "handStale", "hand", "playedFromHand", "returned",
+    "opponentPublicHandReady", "opponentPublicHand", "opponentPublicHandUncertain",
+    "opponentPublicHandUncertainLimit", "overdraw_cards",
+)
+
 
 WINDOW_SETTINGS = os.path.join(HERE, "logs", "tracker-window.json")
 
@@ -64,6 +71,11 @@ def _font(size, bold=False):
     import tkinter.font as tkfont
     return tkfont.Font(family="Microsoft YaHei UI", size=size,
                        weight="bold" if bold else "normal")
+
+
+def _set_label_text(label, text):
+    if label.cget("text") != text:
+        label.configure(text=text)
 
 
 def _card_name(cid):
@@ -248,17 +260,23 @@ class DeckTracker:
         self.listbox.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(self.listbox, bg=BG, bd=0,
                                 highlightthickness=0, yscrollincrement=24)
-        self.scrollbar = tk.Scrollbar(self.listbox, orient="vertical",
-                                      command=self.canvas.yview,
+        self._scroll_gutter = tk.Frame(self.listbox, bg=BG)
+        self._scroll_gutter.pack_propagate(False)
+        self.scrollbar = tk.Scrollbar(self._scroll_gutter, orient="vertical",
+                                      command=self._scroll_main,
                                       troughcolor=BG, bg=BG2,
                                       activebackground=GOLD2, width=10)
+        self._scroll_gutter.configure(width=self.scrollbar.winfo_reqwidth())
+        self._scroll_gutter.pack(side="right", fill="y")
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.inner = tk.Frame(self.canvas, bg=BG)
+        self._card_rows = {}
         self._win = self.canvas.create_window((0, 0), window=self.inner,
                                               anchor="nw")
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.inner.bind("<Configure>", self._on_inner_configure)
+        self.root.bind("<Configure>", self._position_scroll_gutter, add="+")
         for _w in (self.canvas, self.inner):
             self._wheel_bind(_w)
 
@@ -287,7 +305,7 @@ class DeckTracker:
         self.poll()
 
     def _create_public_window(self):
-        self._side_sig = None
+        self._side_rows = {}
         self._side_visible = False
         win = self._public_win = tk.Toplevel(self.root)
         win.withdraw()
@@ -345,59 +363,87 @@ class DeckTracker:
         y = max(top, min(root_y, bottom - height))
         geometry = (x, y, width, height)
         was_mapped = win.winfo_ismapped()
-        if geometry == getattr(self, "_side_geometry", None) and was_mapped:
-            return
+        previous = getattr(self, "_side_geometry", None)
         self._side_geometry = geometry
-        win.geometry(f"{width}x{height}")
-        win.deiconify()
-        if not was_mapped and getattr(self, "_streaming", False):
-            import stream_settings
-            stream_settings.capture_style(win)
-        _place_at(win, x, y)
-        self._apply_window_lock(win)
+        if not was_mapped or previous is None or geometry[2:] != previous[2:]:
+            win.geometry(f"{width}x{height}")
+        if not was_mapped:
+            win.deiconify()
+            if getattr(self, "_streaming", False):
+                import stream_settings
+                stream_settings.capture_style(win)
+            self._apply_window_lock(win)
+        if not was_mapped or previous is None or geometry[:2] != previous[:2]:
+            _place_at(win, x, y)
 
-    def _render_side(self, played, public, uncertain, uncertain_limit, ready, show_played, show_public, make_row):
+    def _sync_rows(self, parent, widgets, items, make_row, bind_wheel):
+        """Update matching rows in place and only pack rows whose order changed."""
+        removed = widgets.keys() - items.keys()
+        resized = bool(removed or items.keys() - widgets.keys())
+        for key in removed:
+            widgets.pop(key).destroy()
+        order = parent.pack_slaves()
+        for index, (key, values) in enumerate(items.items()):
+            widget = widgets.get(key)
+            if key[0] == "label":
+                label, color, gap = values
+                if widget is None:
+                    widget = tk.Label(parent, text=label, bg=BG, fg=color,
+                                      font=self.f_s, anchor="w")
+                    widget.pack(fill="x", pady=gap)
+                else:
+                    _set_label_text(widget, label)
+            else:
+                cid, qty, section, probability = values
+                if widget is None:
+                    widget = make_row(parent, cid, qty, section, probability)
+                else:
+                    widget.set_stats(qty, probability)
+            if key not in widgets:
+                widgets[key] = widget
+                bind_wheel(widget)
+                order.append(widget)
+            if order[index] != widget:
+                widget.pack_configure(before=order[index])
+                order.remove(widget)
+                order.insert(index, widget)
+        return resized
+
+    def _render_side(self, played, public, uncertain, uncertain_limit, ready, show_played,
+                     show_public, make_row, name_of):
         self._side_visible = bool(show_played or show_public)
-        self._sync_public_window()
-        sig = (show_played, tuple(map(tuple, played)), show_public, bool(ready),
-               tuple(map(tuple, public)), tuple(map(tuple, uncertain)), uncertain_limit)
-        if not self._side_visible or sig == self._side_sig:
-            return
-        self._side_sig = sig
-        previous_scroll = self._side_canvas.yview()[0]
-        for child in self._side_inner.winfo_children():
-            child.destroy()
+        items = {}
 
-        def label(text, color=DIM, gap=(0, 2)):
-            widget = tk.Label(self._side_inner, text=text, bg=BG, fg=color,
-                              font=self.f_s, anchor="w")
-            widget.pack(fill="x", pady=gap)
-            self._side_wheel_bind(widget)
+        def label(key, text, color=DIM, gap=(0, 2)):
+            items[("label", key)] = (text, color, gap)
 
         if show_played:
-            label("已使用的牌", GOLD2, (3, 2))
+            label("played", "已使用的牌", GOLD2, (3, 2))
             if not played:
-                label("暂无")
+                label("played_status", "暂无")
             for cid, qty in played:
-                make_row(self._side_inner, cid, qty, "played")
+                items[("played", name_of(cid))] = (cid, qty, "played", None)
         if show_public:
-            label("对手公开牌", GOLD2, (8, 2))
+            label("public", "对手公开牌", GOLD2, (8, 2))
             if not ready:
-                label("公开牌状态确认中")
+                label("public_status", "公开牌状态确认中")
             elif not public and not uncertain:
-                label("暂无公开入手的牌")
+                label("public_status", "暂无公开入手的牌")
             for cid, qty in public:
-                make_row(self._side_inner, cid, qty, "opponent_public")
+                items[("public", name_of(cid))] = (cid, qty, "opponent_public", None)
             if uncertain:
-                label(f"最多 {uncertain_limit} 张存疑 · 下列为候选", GOLD2, (4, 2))
+                label("uncertain", f"最多 {uncertain_limit} 张存疑 · 下列为候选", GOLD2, (4, 2))
                 for cid, qty in uncertain:
-                    make_row(self._side_inner, cid, qty, "opponent_public")
-        self._side_canvas.yview_moveto(previous_scroll)
+                    items[("uncertain", name_of(cid))] = (cid, qty, "opponent_public", None)
+        self._sync_rows(self._side_inner, self._side_rows, items, make_row, self._side_wheel_bind)
+        self._sync_public_window()
 
     def _hide_public(self):
         self._side_visible = False
-        self._side_sig = None
         self._sync_public_window()
+        for row in self._side_rows.values():
+            row.destroy()
+        self._side_rows.clear()
 
     def _stream_mode(self, enabled):
         import stream_settings
@@ -435,6 +481,7 @@ class DeckTracker:
         self.apply_window_settings(options)
 
     def apply_window_settings(self, options):
+        font_changed = self.options["font"] != options["font"]
         self.options = options
         self.board_attack.configure(options.get("show_board_attack", True))
         if self.board_attack.enabled and self._last:
@@ -443,7 +490,11 @@ class DeckTracker:
         self.f_s.configure(size=options["font"])
         self.f_t.configure(size=options["font"] + 1)
         self.card_art.hide()
-        self._layout_sig = None
+        if font_changed:
+            for rows in (self._card_rows, self._side_rows):
+                for key, row in rows.items():
+                    if key[0] != "label":
+                        row.refresh_font()
         if self._last:
             self.render(self._last)
         self._fit_height()
@@ -508,14 +559,12 @@ class DeckTracker:
             return
         self.view = key
         self._paint_view()
-        self._sig = None
         try:
             self.render(self._last or {})
         except Exception:
             pass
 
     def _refresh_filter(self):
-        self._sig = None
         try:
             self.render(self._last or {})
         except Exception:
@@ -561,6 +610,7 @@ class DeckTracker:
             self._apply_snapshot(ready)
 
     def _apply_snapshot(self, snap):
+        self._last = snap
         if self.board_attack.enabled:
             self.board_attack.update(snap)
         # 读取器在结算发生时落盘；窗口关闭、快照过期都不参与判胜负。
@@ -579,19 +629,18 @@ class DeckTracker:
                 self._public_read_status = public_status
                 if not public_status[0] and public_status[1]:
                     print("对手公开牌暂不可读：", public_status[1], flush=True)
-        content = dict(snap)
-        content.pop("sample_at", None)
-        deck_key = None
-        if not snap.get("in_battle"):
+        if snap.get("in_battle"):
+            key = tuple(snap.get(field) for field in CARD_DISPLAY_FIELDS)
+        else:
             import deck_reader
-            deck_key = deck_reader._deck_file_key()
-        key = (content, deck_key)
+            key = (snap.get("game_selection"), snap.get("reason"), deck_reader._deck_file_key())
         if key != getattr(self, "_rendered_snapshot", None):
             try:
                 self.render(snap)
                 self._rendered_snapshot = key
                 if snap.get("in_battle"):
                     status = {"game": "实时对局 · 已使用游戏卡组", "opening": "开局 · 已读取游戏卡组",
+                              "previous": "实时对局 · 沿用上次确认的卡组",
                               "selected": "实时对局 · 使用已选卡组"}.get(
                                   snap.get("deck_source"), "实时对局 · 等待确认游戏卡组")
                 else:
@@ -701,12 +750,12 @@ class DeckTracker:
                 except Exception:
                     item = None
             if not item:
-                self.status_mark.config(text="")
-                self.status_text.config(text="未在对战中 · " +
-                                        str(snap.get("reason") or "")[:40])
+                self._deck_layout = None
+                _set_label_text(self.status_mark, "")
+                _set_label_text(self.status_text, "未在对战中 · " + str(snap.get("reason") or "")[:40])
                 self._hide_public()
-                self._clear()
-                self._layout_sig = None
+                if self._card_rows:
+                    self._clear()
                 return
             from collections import Counter
             rows = [(cid, n, n, 0)
@@ -760,7 +809,7 @@ class DeckTracker:
         hand = list(snap.get("hand") or []) if hand_ready else []
         # 卡组段：还在牌库的卡，显示**牌库剩余数量**（抽上手就减数字，不直接删行）
         from draw_probability import remaining_groups, probability_text
-        deck_items = remaining_groups(rows, name_of)
+        deck_items = remaining_groups(rows, name_of, stable_art=True)
         deck_items.sort(key=lambda x: sort_key(x[0]))
         # 手牌：相同卡名合并成一行 + 数量（用户 2026-10-29）
         hand_by_name = {}
@@ -774,9 +823,8 @@ class DeckTracker:
 
         deck_heading = "牌库中"
         if getattr(self, "_pre_battle", False):
-            self.status_mark.config(text="")
-            self.status_text.config(
-                text=f"{self._pre_source}：{self._pre_name}")
+            _set_label_text(self.status_mark, "")
+            _set_label_text(self.status_text, f"{self._pre_source}：{self._pre_name}")
         else:
             source = snap.get("deck_source")
             if source == "pending":
@@ -785,21 +833,23 @@ class DeckTracker:
                 name = snap["deck_name"]
                 deck_heading = "牌库中 · " + (name if len(name) <= 18 else name[:17] + "…")
             remaining = snap.get("deckCount", snap.get("remaining"))
-            self.status_mark.config(text="【洗回】" if snap.get("returned") else "")
+            _set_label_text(self.status_mark, "【洗回】" if snap.get("returned") else "")
             # 顶栏不再显示爆牌数量（用户 2026-10-30：爆牌区显示卡名）
             hand_status = "手牌 %d" % len(hand) if hand_ready else "等待换牌确认"
-            self.status_text.config(text=hand_status if remaining is None else
-                                    "牌库剩余 %d · %s" % (remaining, hand_status))
+            if snap.get("handStale"):
+                hand_status = "手牌读取中" if not hand else "手牌 %d · 待刷新" % len(hand)
+            _set_label_text(self.status_text, hand_status if remaining is None else
+                            "牌库剩余 %d · %s" % (remaining, hand_status))
 
         from card_art import CardRow
 
-        def make_row(parent, cid, qty, section):
+        def make_row(parent, cid, qty, section, probability):
             m = info(cid)
             row = CardRow(self.card_art, parent, cid, qty,
                           dict(m, name=name_of(cid)), section, self.f_s, self.f_t,
                           CLS_COLOR.get(m.get("class"), "#808080"),
                           RAR_COLOR.get(m.get("rarity"), BG2),
-                          probability=probabilities.get(cid) if section == "deck" else None)
+                          probability=probability)
             return row
 
         show_played = bool(self.options.get("show_played", True) and not self._pre_battle)
@@ -823,9 +873,6 @@ class DeckTracker:
                 groups[label][1] += count
             return sorted(groups.values(), key=lambda item: sort_key(item[0]))
 
-        def side_row(parent, cid, qty, section):
-            self._side_wheel_bind(make_row(parent, cid, qty, section))
-
         deck_remaining = snap.get("deckCount")
         if deck_remaining is None:
             deck_remaining = snap.get("remaining")
@@ -834,85 +881,28 @@ class DeckTracker:
         uncertain_items = grouped_items(opponent_public.uncertain_counts(snap)) if show_public else []
         uncertain_limit = snap.get("opponentPublicHandUncertainLimit", 0)
         self._render_side(played_items, public_items, uncertain_items, uncertain_limit, public_ready,
-                          show_played, show_public, side_row)
-        layout_sig = (deck_heading,
-                      tuple(cid for cid, _ in deck_items),
-                      tuple(cid for cid, _ in hand_items),
-                      tuple(sorted(snap.get("overdraw_cards") or [])),
-                      bool(snap.get("mulliganDone", True)),
-                      bool(deck_items), bool(hand_items and snap.get("mulliganDone", True)),
-                      bool(snap.get("overdraw_cards")))
-        qty_values = {("deck", cid): qty for cid, qty in deck_items}
-        qty_values.update({("hand", cid): qty for cid, qty in hand_items})
+                          show_played, show_public, make_row, name_of)
         from collections import Counter
-        qty_values.update({("overdraw", cid): cnt for cid, cnt in
-                           Counter(snap.get("overdraw_cards") or []).items()})
-        if layout_sig == getattr(self, "_layout_sig", None):
-            # 抽牌通常只改变剩余张数；原位更新数量标签，保留卡名控件，避免整列表闪烁。
-            for key, label in getattr(self, "_qty_labels", {}).items():
-                qty = qty_values.get(key, 0)
-                try:
-                    label.config(text="" if qty == 1 else str(qty),
-                                 probability=probabilities.get(key[1]) if key[0]=="deck" else None)
-                except Exception:
-                    pass
-            self._sig = (layout_sig, tuple(sorted(qty_values.items())))
-            return
-        self._layout_sig = layout_sig
-        self._qty_labels = {}
-        self._sig = (layout_sig, tuple(sorted(qty_values.items())))
-        try:
-            _scroll_before = self.canvas.yview()
-        except Exception:
-            _scroll_before = None
-        self._clear()
-        self._row_count = 0
-        self._section = "deck"
-
-        def add_header(text):
-            self._row_count = getattr(self, "_row_count", 0) + 1
-            if text == deck_heading:
-                self._section = "deck"
-            elif text == "手牌中":
-                self._section = "hand"
-            elif text == "爆牌中":
-                self._section = "overdraw"
-            tk.Label(self.inner, text=text, bg=BG, fg=GOLD2, font=self.f_s,
-                     anchor="w").pack(fill="x", pady=(4, 1))
-
-        def add_row(cid, qty):
-            self._row_count = getattr(self, "_row_count", 0) + 1
-            section = getattr(self, "_section", "deck")
-            row = make_row(self.inner, cid, qty, section)
-            self._qty_labels[(section, cid)] = row
-            self._wheel_bind(row)
-
-        add_header(deck_heading)
-        for cid, qty in deck_items:
-            add_row(cid, qty)
-        # 换牌阶段不显示手牌（用户 2026-10-31：换牌结束才显示）
-        # 有手牌就显示：不再看 mulliganDone/turn（这俩标志不可靠，
-        # 曾导致「换牌结束后手牌一直不显示」）
-        if hand_items:
-            # 手牌按卡名合并后，一张一行 + 数量
-            add_header("手牌中")
-            for cid, qty in hand_items[:40]:
-                add_row(cid, qty)
-        # 爆牌区（手牌下方）：显示被爆掉的卡名，同名合并，1 张不显示数字
-        from collections import Counter
-        over_cards = [c for c in (snap.get("overdraw_cards") or []) if c]
-        if over_cards:
-            add_header("爆牌中")
-            over_by = Counter(over_cards)
-            for cid, cnt in sorted(over_by.items(),
-                                   key=lambda x: sort_key(x[0])):
-                add_row(cid, cnt)
-        self._fit_height()
-        if _scroll_before:
-            try:
-                self.canvas.yview_moveto(_scroll_before[0])
-            except Exception:
-                pass
+        over_by = Counter(c for c in (snap.get("overdraw_cards") or []) if c)
+        over_items = sorted(over_by.items(), key=lambda item: sort_key(item[0]))
+        items = {}
+        for section, title, cards in (("deck", deck_heading, deck_items),
+                                       ("hand", "手牌中", hand_items[:40]),
+                                       ("overdraw", "爆牌中", over_items)):
+            if cards or section == "deck":
+                items[("label", section)] = (title, GOLD2, (4, 1))
+            for cid, qty in cards:
+                key = cid if section == "overdraw" else name_of(cid)
+                probability = probabilities[cid] if section == "deck" else None
+                items[(section, key)] = (cid, qty, section, probability)
+        rows_changed = self._sync_rows(self.inner, self._card_rows, items, make_row, self._wheel_bind)
+        layout = (self._pre_battle, self.options["width"], self.options["height"], self.options["auto"],
+                  tuple(sorted((cid, total) for cid, total, *_ in rows if total > 0)))
+        # During a match the list scrolls. Resizing the native window on every
+        # draw can repaint the whole overlay and move the rows above the change.
+        if layout != getattr(self, "_deck_layout", None) or (self._pre_battle and rows_changed):
+            self._fit_height()
+        self._deck_layout = layout
 
     def _tracker_limits(self):
         left, top, right, bottom = _monitor_workarea(self.root)
@@ -938,34 +928,24 @@ class DeckTracker:
             position = (max(left, min(x, right - w)), max(top, min(y, bottom - h)))
             if position != (x, y):
                 _place_at(self.root, *position)
-            overflow = self.inner.winfo_reqheight() > self.canvas.winfo_height() + 2
-            if overflow and not self.scrollbar.winfo_manager():
-                # 滚动条靠屏幕内侧：左侧窗口放右边，右侧窗口放左边。
-                sw = self.root.winfo_screenwidth()
-                side = "right" if self.root.winfo_x() < sw // 2 else "left"
-                self.scrollbar.pack(side=side, fill="y", before=self.canvas)
-            elif not overflow and self.scrollbar.winfo_manager():
-                self.scrollbar.pack_forget()
         except Exception:
             pass
 
     def _clear(self):
-        self.card_art.clear_rows()
-        # 行在内嵌 frame 里（canvas 的滚动内容），清空它并回到顶部
-        try:
-            rows = self.inner.winfo_children()
-        except Exception:
-            rows = []
-        for w in rows:
-            w.destroy()
-        # ⚠️ 不要在这里重置 self._sig：render() 先设 sig 再调 _clear，
-        #    重置会导致每帧都判定"数据变了"→ 整窗重建 → 卡名闪烁。
-        try:
-            self.canvas.yview_moveto(0.0)
-        except Exception:
-            pass
+        for row in self._card_rows.values():
+            row.destroy()
+        self._card_rows.clear()
+        self.canvas.yview_moveto(0.0)
 
     # ---------------- 滚轮滚动 ----------------
+    def _position_scroll_gutter(self, event):
+        if event.widget is not self.root:
+            return
+        left, _, right, _ = _monitor_workarea(self.root)
+        side = "right" if self.root.winfo_rootx() < (left + right) / 2 else "left"
+        if self._scroll_gutter.pack_info()["side"] != side:
+            self._scroll_gutter.pack_configure(side=side)
+
     def _on_canvas_configure(self, event):
         try:
             self.canvas.itemconfigure(self._win, width=event.width)
@@ -976,19 +956,33 @@ class DeckTracker:
     def _on_inner_configure(self, _event=None):
         self._update_scrollregion()
 
-    def _update_scrollregion(self):
+    def _update_scrollregion(self, hold_position=True):
         try:
-            box = self.canvas.bbox("all")
+            box = self.canvas.bbox(self._win)
             if box is not None:
+                height = self.canvas.winfo_height()
+                offset = self.canvas.canvasy(0)
+                if hold_position and 0 < offset < box[3]:
+                    # Deleting a row at the bottom would otherwise clamp the scroll position.
+                    box = (*box[:3], max(box[3], int(offset + height)))
                 self.canvas.configure(scrollregion=box)
+                if box[3] - box[1] > height + 2:
+                    if not self.scrollbar.winfo_manager():
+                        self.scrollbar.pack(fill="both", expand=True)
+                elif self.scrollbar.winfo_manager():
+                    self.scrollbar.pack_forget()
         except Exception:
             pass
+
+    def _scroll_main(self, *args):
+        self._update_scrollregion(hold_position=False)
+        self.canvas.yview(*args)
 
     def _wheel_bind(self, w):
         try:
             w.bind("<MouseWheel>", self._on_mousewheel)
-            w.bind("<Button-4>", lambda _e: self.canvas.yview_scroll(-3, "units"))
-            w.bind("<Button-5>", lambda _e: self.canvas.yview_scroll(3, "units"))
+            w.bind("<Button-4>", lambda _e: self._scroll_main("scroll", -3, "units"))
+            w.bind("<Button-5>", lambda _e: self._scroll_main("scroll", 3, "units"))
         except Exception:
             pass
 
@@ -1032,7 +1026,7 @@ class DeckTracker:
         if step == 0:
             step = 1 if delta > 0 else -1
         try:
-            self.canvas.yview_scroll(-1 * step, "units")
+            self._scroll_main("scroll", -step, "units")
         except Exception:
             pass
 

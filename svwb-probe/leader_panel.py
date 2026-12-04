@@ -57,6 +57,7 @@ import argparse
 import ctypes
 import io
 import json
+import math
 import os
 import sys
 import time
@@ -66,7 +67,7 @@ import tkinter.font as tkfont
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 DEF_OVERLAY = os.path.normpath(os.path.join(
-    HERE, "..", "dsh-shadowverse-huanjing", "shots", "live", "overlay.json"))
+    HERE, "..", "shadowverseworldbyd", "shots", "live", "overlay.json"))
 DEF_POS = os.path.join(HERE, "logs", "panel-pos.json")
 DEF_SETTINGS = os.path.join(HERE, "logs", "panel-settings.json")
 DEF_LEADER_SET = os.path.join(HERE, "logs", "leader-settings.json")
@@ -287,7 +288,16 @@ def _truthy(v):
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return type(v) is int or (isinstance(v, float) and math.isfinite(v))
+
+
+def _number(v, default=0):
+    try:
+        if isinstance(v, str):
+            v = float(v)
+        return int(v) if _is_num(v) else default
+    except (ValueError, OverflowError):
+        return default
 
 
 def item_key(it):
@@ -320,7 +330,7 @@ def parse_snapshot(raw):
     base = {"kind": "missing", "phase": "", "items": [], "error": "",
             "game_over": [], "game_over_false": False, "new_game": False,
             "players": 0, "others": 0, "special": [], "evolve": None,
-            "updated_at": ""}
+            "updated_at": "", "has_effects": False, "has_special": False, "has_evolve": False}
     if raw is None:
         return base
     try:
@@ -362,6 +372,7 @@ def parse_snapshot(raw):
     # ── 其他随从效果（徒姬 / 维尔伯特 这类）——只在"我方真的出现"时由判定器写 ──
     raw_spec = doc.get("specialEffects")
     if isinstance(raw_spec, list):
+        base["has_special"] = True
         for rec in raw_spec:
             if not isinstance(rec, dict):
                 continue
@@ -371,17 +382,17 @@ def parse_snapshot(raw):
             base["special"].append({
                 "desc": d,
                 "value": _text(rec.get("value")),
-                "atk": int(rec.get("atk") or 0),
-                "hp": int(rec.get("hp") or 0),
+                "atk": _number(rec.get("atk")),
+                "hp": _number(rec.get("hp")),
                 "source": _text(rec.get("source")),
                 "note": _text(rec.get("note")),
             })
     base["updated_at"] = str(doc.get("updatedAt") or "")
     ev = doc.get("evolveCount")
+    base["has_evolve"] = "evolveCount" in doc
     if isinstance(ev, dict):
         ev = ev.get("total")
-    if _is_num(ev):
-        base["evolve"] = int(ev)
+    base["evolve"] = _number(ev, None)
 
     # 字段不存在 = 没有新效果，这是正常情况，不是错误
     if "leaderEffects" not in doc:
@@ -413,30 +424,13 @@ def parse_snapshot(raw):
         else:
             others += 1
         # 回合：判定器用「我方幻境等级」代理，可能是数字、数字字符串或缺失
-        rnd = rec.get("round")
-        if isinstance(rnd, bool) or rnd is None:
-            rnd = None
-        elif isinstance(rnd, (int, float)):
-            rnd = int(rnd)
-        elif isinstance(rnd, str):
-            s = rnd.strip()
-            rnd = int(s) if s.isdigit() else None
-        else:
-            rnd = None
+        rnd = _number(rec.get("round"), None)
         if rnd is not None and rnd <= 0:
             rnd = None                    # 0 / 负数表示「还没读到」，不显示成第0回合
         display = text or desc or aura or name or source or "（未命名效果）"
 
         # 数值：折叠态和详情窗都要**自己按来源累加**，所以必须保留 atk/hp。
         # 之前漏了这两个字段，界面上就全变成 +0/+0（实测踩到）。
-        def _num(v):
-            if isinstance(v, bool) or v is None:
-                return 0
-            try:
-                return int(float(v))
-            except Exception:
-                return 0
-
         items.append({
             "side": side,
             # 折叠态与详情窗都直接用判定器给的 text（含「×2 → +2/+0」这类叠加信息）
@@ -447,11 +441,11 @@ def parse_snapshot(raw):
             "source": source,
             "cardId": card,
             "round": rnd,
-            "atk": _num(rec.get("atk")),
-            "hp": _num(rec.get("hp")),
-            "count": max(1, _num(rec.get("count"))),
+            "atk": _number(rec.get("atk")),
+            "hp": _number(rec.get("hp")),
+            "count": max(1, _number(rec.get("count"))),
         })
-    base.update(items=items, players=players, others=others)
+    base.update(items=items, players=players, others=others, has_effects=True)
     return base
 
 
@@ -567,10 +561,14 @@ class LeaderPanel:
         self._game_over = False       # 上一轮是否已判定「整局结束」
         # 悬浮球：默认收成球，点一下才展开面板（用户 2026-10-18 要求）
         self.ball_mode = True
+        self._page = "auras"
+        self._catalog = None
+        self._aura_error = None
         self._special = []            # 其他随从效果（徒姬/维尔伯特…）
         self.evolve_count = None      # 本局进化次数（常显）
         self._ball_badge = 0
         self._last_raw = object()      # 哨兵：保证第一次一定处理
+        self._overlay_mtime = None
         self._last_log_sig = None      # 日志去重（同一状态只记一次）
         self._drag = None             # 主面板拖动：按下时的 (屏幕x, 屏幕y, 窗x, 窗y)
         self._moved = False           # 主面板这次按下是否已经算拖动（区分点击）
@@ -594,7 +592,7 @@ class LeaderPanel:
         self._build()
         # 默认是“收起成球”的状态：把面板控件先收起来、只留球
         if getattr(self, "ball_mode", False):
-            for w in (self.head, self.rule, self.body, self.foot):
+            for w in (self.head, self.rule, self.tabs, self.pages, self.foot):
                 try:
                     w.pack_forget()
                 except tk.TclError:
@@ -686,9 +684,17 @@ class LeaderPanel:
             return                      # 球形态固定 56x56，不按内容调高度
         try:
             self.root.update_idletasks()
-            need = self._chrome_h() + self.body.winfo_reqheight() + 8
-            sh = self.root.winfo_screenheight()
-            self.h = int(max(self.base_h, min(max(90, sh - 40), need)))
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            if self._page == "catalog":
+                extra = max(0, self._font_size - FONT_DEF)
+                width = int(round((516 + extra * 16) * _SCALE))
+                height = int(round((474 + extra * 20) * _SCALE))
+                self.w = min(max(280, sw - 24), max(self.base_w, width))
+                self.h = min(max(220, sh - 40), max(self.base_h, height))
+            else:
+                self.w = self.base_w
+                need = self._chrome_h() + self.body.winfo_reqheight() + 8
+                self.h = int(max(self.base_h, min(max(90, sh - 40), need)))
             self.root.geometry("%dx%d" % (self.w, self.h))
         except Exception:
             self.h = self.base_h
@@ -718,6 +724,8 @@ class LeaderPanel:
         # 两三行、来源名每行只剩几个字，详情窗看着很挤）。
         self._effect_wrap = max(160, self._detail_w - 90)
         self._source_wrap = max(140, self._detail_w - 120)
+        if self._catalog is not None:
+            self._catalog.refresh_font()
         if getattr(self, "ball_mode", False):
             self._draw_ball()
             return
@@ -817,7 +825,21 @@ class LeaderPanel:
         self.rule = divider(self.outer)
         self.rule.pack(fill="x", padx=6, pady=(3, 2))
 
-        self.body = tk.Frame(self.outer, bg=BG)
+        self.tabs = tk.Frame(self.outer, bg=BG)
+        self.tabs._lp_dragged = True
+        self.tabs.pack(fill="x", padx=8, pady=(1, 5))
+        self.tab_buttons = {}
+        for key, text in (("auras", "光环"), ("catalog", "随从图鉴")):
+            button = tk.Button(self.tabs, text=text, command=lambda value=key: self._select_page(value),
+                               font=self.f_s, bd=0, padx=10, pady=3, highlightthickness=0,
+                               bg=BG if key != self._page else BG2,
+                               fg=DIM if key != self._page else GOLD,
+                               activebackground=HOVER, activeforeground=GOLD, cursor="hand2")
+            button.pack(side="left", padx=(0, 4))
+            self.tab_buttons[key] = button
+        self.pages = tk.Frame(self.outer, bg=BG)
+        self.pages.pack(fill="both", expand=True)
+        self.body = tk.Frame(self.pages, bg=BG)
         self.body.pack(fill="both", expand=True)
 
         self.foot = tk.Label(self.outer, text="", bg=BG, fg=GOLD2,
@@ -828,6 +850,34 @@ class LeaderPanel:
         polish(self.outer)
         self._bind_drag(self.outer)
         root.bind("<Escape>", self._on_escape)
+
+    def _select_page(self, page):
+        from ui_theme import themed_config
+
+        self._page = page
+        colors = getattr(self.root, "_console_theme_colors", {})
+        for key, button in self.tab_buttons.items():
+            themed_config(button, colors, bg=BG2 if key == page else BG, fg=GOLD if key == page else DIM)
+        if page == "catalog":
+            self._close_detail(silent=True)
+            self.body.pack_forget()
+            self.foot.pack_forget()
+            if self._catalog is None:
+                from follower_catalog import FollowerCatalog
+                self._catalog = FollowerCatalog(self.pages, self.f_name, self.f_src)
+            self._catalog.frame.pack(fill="both", expand=True)
+        else:
+            if self._catalog is not None:
+                self._catalog.frame.pack_forget()
+            self.body.pack(fill="both", expand=True)
+            self.foot.pack(fill="x", padx=8, pady=(0, 3))
+            if self._aura_error and not self.acc:
+                self._render_error(self._aura_error)
+            else:
+                self._render_items(self.acc)
+        self._resize_for_fonts()
+        self.root.update_idletasks()
+        self._clamp_to_screen()
 
     def _on_escape(self, _e=None):
         if self._detail_is_open():
@@ -1177,7 +1227,7 @@ class LeaderPanel:
             return
         self.ball_mode = True
         self._close_detail(silent=True)
-        for w in (self.head, self.rule, self.body, self.foot):
+        for w in (self.head, self.rule, self.tabs, self.pages, self.foot):
             try:
                 w.pack_forget()
             except tk.TclError:
@@ -1211,15 +1261,10 @@ class LeaderPanel:
             pass
         self.head.pack(fill="x", padx=8, pady=(4, 0))
         self.rule.pack(fill="x", padx=6, pady=(3, 2))
-        self.body.pack(fill="both", expand=True)
-        self.foot.pack(fill="x", padx=8, pady=(0, 3))
-        try:
-            self.root.geometry("%dx%d+%d+%d"
-                               % (self.w, self.h, self._place_x, self._place_y))
-        except tk.TclError:
-            pass
+        self.tabs.pack(fill="x", padx=8, pady=(1, 5))
+        self.pages.pack(fill="both", expand=True)
         self._apply_alpha()
-        self._render_items(self.acc)
+        self._select_page(self._page)
         self._log("展开面板（%d 个效果）" % self._ball_badge)
 
     def _section(self, title):
@@ -1292,6 +1337,7 @@ class LeaderPanel:
         try:
             return (self.f_title.metrics("linespace") + 4
                     + self.rule.winfo_reqheight() + 3 + 2  # 分隔线上下留白
+                    + self.tabs.winfo_reqheight() + 6
                     + self.f_src.metrics("linespace") + 3 + 2)
         except tk.TclError:
             return 48
@@ -1821,7 +1867,6 @@ class LeaderPanel:
     # ---------- 折叠态渲染 ----------
     def _render_items(self, items):
         self.items = list(items)
-        self._clear()
 
         # 折叠态：**直接写效果**（用户要求：不要写「光环N」，要写效果本身）。
         # 同一种效果只显示一行，数值是**各来源累加**后的合计；
@@ -1847,6 +1892,10 @@ class LeaderPanel:
         self._ball_badge = len(rows) + len(special)
         if getattr(self, "ball_mode", False):
             self._draw_ball()
+            return
+        if self._page != "auras":
+            return
+        self._clear()
 
         if not rows and not special and evolve is None:
             tk.Label(self.body, text="（暂无主战者效果）", bg=BG, fg=DIM,
@@ -1991,6 +2040,9 @@ class LeaderPanel:
             self._bind_drag(child)
 
     def _render_error(self, message):
+        self._aura_error = message
+        if self.ball_mode or self._page != "auras":
+            return
         self._clear()
         box = tk.Frame(self.body, bg=BG)
         box.pack(fill="both", expand=True, padx=8, pady=(2, 4))
@@ -2041,17 +2093,25 @@ class LeaderPanel:
 
     def _check_overlay(self):
         raw, snap = _read_snapshot(self.path)     # 内含重试（见 _read_snapshot）
+        kind = snap.get("kind")
+        if kind == "ok":
+            try:
+                self._overlay_mtime = os.path.getmtime(self.path)
+            except OSError:
+                pass
+        stale = self._overlay_mtime is not None and time.time() - self._overlay_mtime > 60
+        sample_key = (raw, stale)
 
         # 内容没变：不做任何事。
         # ⚠️ 只有**解析成功**才记「已处理过这份内容」：否则读到坏内容后
         #    同一个 raw 会被永久判定成"没变化"，面板就再也不会重试了。
-        if raw == self._last_raw and snap.get("kind") != "error":
+        if sample_key == self._last_raw and (kind != "error" or stale):
             return
-        if snap.get("kind") != "error":
-            self._last_raw = raw
+        if kind != "error" or stale:
+            self._last_raw = sample_key
 
         # ① 读不到数据：**仍然显示**（用户要求：面板要一直能看到），保留累积内容
-        if snap["kind"] == "missing":
+        if kind == "missing" and not stale:
             self._set_visible(True)
             self._log_once("missing",
                            "显示（overlay.json 不存在，已累积的 %d 条保留）"
@@ -2059,7 +2119,7 @@ class LeaderPanel:
             return
 
         # ② 数据损坏：有内容就继续显示列表，没内容才弹「数据读取失败」
-        if snap["kind"] == "error":
+        if kind == "error" and not stale:
             self._set_visible(True)
             if self.acc:
                 self._log_once(("error", snap["error"]),
@@ -2077,26 +2137,17 @@ class LeaderPanel:
         #    operate / battle 都算在局内：单场战斗结束**不清空**。
         phase = snap["phase"]
         ended = bool(snap["game_over"])
+        self._aura_error = None
         # 用户 2026-10-18：**没在游戏里时，悬浮窗里的内容要清零**（窗口留着）。
         # 除了显式 out-of-game 阶段，overlay.json 太久没更新（判定器停了/游戏退了）
         # 也按"不在局内"处理，否则会一直显示上一局的旧效果。
         # phase 为空/None = 判定器还没定论（开局、结算瞬间都会短暂出现），
         # **不能**当成"离开对局"去清空，否则对局中球会突然变空（用户实测）。
-        in_game = (phase is None) or (phase not in OUT_OF_GAME_PHASES)
-        try:
-            _upd = str(snap.get("updated_at") or "")
-            if _upd:
-                _h, _m, _sec = [int(x) for x in _upd.split(":")]
-                _now = time.localtime()
-                _t = _now.tm_hour * 3600 + _now.tm_min * 60 + _now.tm_sec
-                if abs(_t - (_h * 3600 + _m * 60 + _sec)) > 60:
-                    in_game = False          # 超过 1 分钟没更新 = 不在局内
-        except Exception:
-            pass
+        in_game = not stale and phase not in OUT_OF_GAME_PHASES
         out_game = (not ended) and (not in_game)
         if ended or out_game:
             reason = ("、".join(snap["game_over"]) if ended
-                      else ("phase=%s" % (phase or "?")))
+                      else ("数据已过期" if stale else "phase=%s" % (phase or "?")))
             n = len(self.acc)
             self.acc = []
             self._acc_sig = None
@@ -2126,7 +2177,6 @@ class LeaderPanel:
 
         # ⑤ 只合并我方条目；先按 (效果, 来源) 合并同一张牌的重复条目（×N）
         incoming = {}
-        order = []
         for it in snap["items"]:
             if it["side"] != "player":
                 continue                    # 规则 1：对方光环不显示
@@ -2136,7 +2186,6 @@ class LeaderPanel:
                 rec = dict(it)
                 rec["count"] = max(1, int(it.get("count") or 1))
                 incoming[key] = rec
-                order.append(key)
             else:
                 # 同一张牌触发多次：次数累加、数值累加（同一次快照内才算，
                 # 重复轮询同一份快照不会虚增，因为下面是**覆盖**不是追加）
@@ -2146,40 +2195,19 @@ class LeaderPanel:
                 if hit.get("round") is None and it.get("round") is not None:
                     hit["round"] = it.get("round")
 
-        # 用户 2026-10-18：面板**以判定器的列表为准**整体替换。
-        # 之前是只增不减（acc 累积），判定器换了新一局、清空光环后，
-        # 面板还留着上一局的条目 —— 就是"上一局状态没重置"的根因。
-        try:
-            self.acc = [dict(v) for v in incoming.values()] if incoming else []
-        except Exception:
-            pass
-        index = {item_key(it): it for it in self.acc}
         added, updated = [], 0
-        for key in order:
-            it = incoming[key]
-            hit = index.get(key)
-            if hit is None:
-                new = dict(it)
-                self.acc.append(new)
-                index[key] = new
-                added.append(new)
-            elif (hit.get("name"), hit.get("text"), hit.get("source"),
-                  hit.get("cardId"), hit.get("round"),
-                  hit.get("atk"), hit.get("hp"),
-                  int(hit.get("count") or 1)) != (
-                    it.get("name"), it.get("text"), it.get("source"),
-                    it.get("cardId"), it.get("round"),
-                    it.get("atk"), it.get("hp"),
-                    int(it.get("count") or 1)):
-                # 同一效果的「份数/叠加数值/来源/回合」变了 → 原地更新，不新增一行
-                for f in ("name", "text", "desc", "source", "cardId", "round",
-                          "atk", "hp", "count"):
-                    hit[f] = it.get(f)
-                updated += 1
+        if snap["has_effects"]:
+            # A complete list replaces the previous list, including an explicit empty list.
+            previous = {item_key(it): it for it in self.acc}
+            added = [it for key, it in incoming.items() if key not in previous]
+            updated = sum(1 for key, it in incoming.items() if key in previous and previous[key] != it)
+            self.acc = list(incoming.values())
 
         # ⑥ 刷新显示：有累积就显示（operate/battle 都显示；离开对局上面已隐藏）
-        self._special = list(snap.get("special") or [])
-        self.evolve_count = snap.get("evolve")
+        if snap["has_special"]:
+            self._special = snap["special"]
+        if snap["has_evolve"]:
+            self.evolve_count = snap["evolve"]
         acc_sig = (
             tuple((it.get("desc"), it.get("text"), it.get("source"),
                    it.get("cardId"), it.get("round"),

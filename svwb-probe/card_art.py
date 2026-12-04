@@ -510,30 +510,42 @@ class CardRow(tk.Canvas):
         self.manager, self.cid, self.qty, self.meta = manager, int(cid), qty, meta
         self.section, self.text_font, self.bold_font, self.color = section, font, bold_font, color
         self.probability = probability
+        self._painted_size = None
+        self._stats_layout = None
         row_height = max(30, font.metrics("linespace") + 10)
         super().__init__(parent, height=row_height, bg="#171c25", highlightthickness=2,
                          highlightbackground=rarity, bd=0, cursor="arrow")
         self.pack(fill="x", pady=1)
         self.photo = None
-        self.bind("<Configure>", lambda e: self.paint())
+        self.stats_photo = None
+        self._picture = self.create_image(0, 0, anchor="nw")
+        self._stats = self.create_image(0, 0, anchor="nw")
+        self.bind("<Configure>", self._resize)
         self.bind("<Enter>", lambda e: manager.enter(self), add="+")
         self.bind("<Leave>", lambda e: manager.leave(self), add="+")
         manager.rows.setdefault(base_banner_id(self.cid), []).append(self)
         manager.ensure(self.cid)
 
     def config(self, cnf=None, **kwargs):
-        repaint = False
-        if "text" in kwargs:
-            value = kwargs.pop("text")
-            repaint = repaint or str(value) != str(self.qty)
-            self.qty = value
-        if "probability" in kwargs:
-            value = kwargs.pop("probability")
-            repaint = repaint or value != self.probability
-            self.probability = value
+        qty = kwargs.pop("text", self.qty)
+        probability = kwargs.pop("probability", self.probability)
         if cnf or kwargs:
             super().config(cnf, **kwargs)
-        if repaint:
+        self.set_stats(qty, probability)
+
+    def set_stats(self, qty, probability):
+        if str(qty) == str(self.qty) and probability == self.probability:
+            return
+        self.qty, self.probability = qty, probability
+        self._paint_stats()
+
+    def refresh_font(self):
+        height = max(30, self.text_font.metrics("linespace") + 10)
+        self.configure(height=height)
+        self.paint()
+
+    def _resize(self, event):
+        if (event.width, event.height) != self._painted_size:
             self.paint()
 
     def paint(self):
@@ -545,7 +557,6 @@ class CardRow(tk.Canvas):
         if width < 80 or height < 12:
             return
         banner_path = artwork_path(base_banner_id(self.cid), ROW_BANNER_ART)
-        self.delete("all")
         played = self.section == "played"
         surface = "#a6adb5" if played else "#171c25"
         foreground = "#161c24" if played else "#f3f0e8"
@@ -557,48 +568,22 @@ class CardRow(tk.Canvas):
         cost = str(self.meta.get("cost", 0))
         cost_width = max(24, round(draw.textlength("20", font=bold)) + 10)
         kind = {1: "随从", 2: "护符", 3: "护符", 4: "法术"}.get(self.meta.get("type"))
-        quantity = str(self.qty).strip()
-        count = f"×{quantity}" if quantity not in ("", "0", "1") else ""
-        probability = str(self.probability) if self.section == "deck" and self.probability is not None else ""
         info_size = max(10, pixels - 2)
         stat_right = width - 4
         padding = 4
         while True:
             info_font = ui_font(info_size, True)
-            count_width = round(draw.textlength("×99", font=info_font)) if count or probability else 0
-            rate_width = round(draw.textlength("99.9%", font=info_font)) if probability else 0
+            count_width = round(draw.textlength("×99", font=info_font))
+            rate_width = round(draw.textlength("99.9%", font=info_font)) if self.section == "deck" else 0
             kind_width = round(draw.textlength("护符", font=info_font))
-            gap = max(3, min(7, round(info_size / 4)))
+            gap = max(5, min(9, round(info_size / 2))) if rate_width else 0
             stat_left = stat_right - count_width - rate_width - gap - 2*padding
             if info_size <= 10 or stat_left - kind_width >= cost_width + 88:
                 break
             info_size -= 1
 
-        box = None
-        pieces = []
-        if (count or probability) and stat_left >= 0:
-            right, center = stat_right - padding, height / 2
-            if probability:
-                position = right, center
-                bounds = draw.textbbox(position, probability, font=info_font, anchor="rm")
-                pieces.append((position, probability, info_font, "#e0efff", bounds))
-                right = bounds[0] - gap
-            if count:
-                count_font = info_font
-                count_pixels = draw.textlength(count, font=info_font)
-                if probability and count_pixels > count_width:
-                    count_font = ui_font(max(7, int(info_size * count_width / count_pixels)), True)
-                position = right, center
-                bounds = draw.textbbox(position, count, font=count_font, anchor="rm")
-                pieces.append((position, count, count_font, "#fff1d3", bounds))
-            top = 0 if probability else max(1, min(item[4][1] for item in pieces) - 2)
-            bottom = height - 1 if probability else min(height - 2, max(item[4][3] for item in pieces) + 2)
-            box = (min(item[4][0] for item in pieces) - padding, top, stat_right, bottom)
-        self.probability_box = box if probability else None
-
-        art_edge = max(0, int(box[0])) if box else None
-        if banner_path is not None and art_edge != 0:
-            background = self.manager.banner(banner_path, width, height, played, right_edge=art_edge)
+        if banner_path is not None and stat_left > 0:
+            background = self.manager.banner(banner_path, width, height, played, right_edge=stat_left)
             if background is not None:
                 image.paste(background, (0, 0))
         draw.rectangle((3, 3, cost_width + 3, height - 4), fill=self.color)
@@ -609,16 +594,6 @@ class CardRow(tk.Canvas):
         if kind:
             draw.text((kind_right, height / 2), kind, font=info_font,
                       fill=foreground, anchor="rm", stroke_width=1, stroke_fill=stroke_fill)
-
-        if box:
-            draw.rectangle(box, fill="#24384d", outline="#778599")
-            if len(pieces) == 2:
-                probability_left = pieces[0][4][0]
-                count_right = pieces[1][4][2]
-                divider_x = round((count_right + probability_left) / 2)
-                draw.line((divider_x, box[1] + 1, divider_x, box[3] - 1), fill="#778599")
-            for point, text, text_font, color, _ in pieces:
-                draw.text(point, text, font=text_font, fill=color, anchor="rm")
 
         x = cost_width + 9
         name_space = max(0, kind_right - kind_width - x - 7)
@@ -631,10 +606,60 @@ class CardRow(tk.Canvas):
             draw.text((x, height / 2), name, font=font, fill=foreground, anchor="lm",
                       stroke_width=max(1, round(pixels / 11)),
                       stroke_fill=stroke_fill)
-        self.photo = ImageTk.PhotoImage(image, master=self.manager.root)
-        self.create_image(inset, inset, image=self.photo, anchor="nw")
+        photo = ImageTk.PhotoImage(image, master=self.manager.root)
+        self.coords(self._picture, inset, inset)
+        self.itemconfigure(self._picture, image=photo)
+        self.photo = photo
+        self._painted_size = self.winfo_width(), self.winfo_height()
+        self._stats_layout = (inset, stat_left, stat_right, height, info_size,
+                              count_width, rate_width, gap, padding)
+        self._paint_stats()
+
+    def _paint_stats(self):
+        if self._stats_layout is None:
+            return
+        inset, left, right, height, size, count_width, rate_width, gap, padding = self._stats_layout
+        quantity = str(self.qty).strip()
+        count = f"×{quantity}" if quantity not in ("", "0", "1") else ""
+        probability = str(self.probability) if self.section == "deck" and self.probability is not None else ""
+        self.probability_box = None
+        if left < 0 or not (count or probability):
+            self.itemconfigure(self._stats, state="hidden")
+            return
+        width = right - left + 1
+        image = Image.new("RGBA", (width, height))
+        draw = ImageDraw.Draw(image)
+        font = ui_font(size, True)
+        center = height / 2
+        rate_x = width - 1 - padding
+        count_x = rate_x - rate_width - gap if probability else rate_x
+        count_font = font
+        if count:
+            text_width = draw.textlength(count, font=font)
+            if text_width > count_width:
+                count_font = ui_font(max(7, int(size * count_width / text_width)), True)
+        if probability:
+            top, bottom = 0, height - 1
+            self.probability_box = (left, top, right, bottom)
+        else:
+            bounds = draw.textbbox((count_x, center), count, font=count_font, anchor="rm")
+            top, bottom = max(1, bounds[1] - 2), min(height - 2, bounds[3] + 2)
+        draw.rectangle((0, top, width - 1, bottom), fill="#24384d", outline="#778599")
+        if probability:
+            draw.text((rate_x, center), probability, font=font, fill="#e0efff", anchor="rm")
+        if count:
+            if probability:
+                divider = count_x + gap // 2
+                draw.line((divider, 1, divider, height - 2), fill="#778599")
+            draw.text((count_x, center), count, font=count_font, fill="#fff1d3", anchor="rm")
+        photo = ImageTk.PhotoImage(image, master=self.manager.root)
+        self.coords(self._stats, inset + left, inset)
+        self.itemconfigure(self._stats, image=photo, state="normal")
+        self.stats_photo = photo
 
     def destroy(self):
+        if self.manager.hover_row is self:
+            self.manager.clear_rows()
         key = base_banner_id(self.cid)
         rows = self.manager.rows.get(key, [])
         if self in rows:

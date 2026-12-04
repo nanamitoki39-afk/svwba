@@ -37,6 +37,15 @@ def copy_missing(src, dst):
         tmp.unlink(missing_ok=True)
 
 
+def migrate_overlay_settings(old, new):
+    source = old / "shadowverseworldbyd/shots/live"
+    if not source.is_dir():
+        source = old / "dsh-shadowverse-huanjing/shots/live"
+    target = new / "shadowverseworldbyd/shots/live"
+    for name in ("overlay-settings.json", "overlay-pos.json"):
+        copy_missing(source / name, target / name)
+
+
 def migrate_version(root, check=False):
     probe = root / "svwb-probe"
     marker = probe / "logs" / ".upgrade-complete"
@@ -44,6 +53,24 @@ def migrate_version(root, check=False):
     if not match or marker.exists():
         return
     current = tuple(int(part) for part in match.groups() if part is not None)
+    update_source = marker.with_name(".update-source")
+    if update_source.is_file():
+        name = update_source.read_text(encoding="utf-8").strip()
+        old = root.parent / name
+        # A local online update points to the exact previous installation.
+        from release_update import _preserve_data, installed_version
+        if (not name or old.name != name or old.parent != root.parent or old.resolve() != old or
+                installed_version(old) >= current):
+            raise OSError("找不到可迁移的旧版助手目录")
+        if check:
+            print("可迁移的旧版：", old)
+            return
+        import singleton
+        if singleton.exists("SvwbConsole"):
+            raise OSError("请先关闭旧版助手，再启动新版")
+        _preserve_data(old, root)
+        update_source.unlink(missing_ok=True)
+        return
     candidates = []
     for old in root.parent.iterdir():
         m = VERSION_DIR.fullmatch(old.name)
@@ -68,6 +95,7 @@ def migrate_version(root, check=False):
                 raise OSError("请先关闭旧版助手和读取器，再启动新版")
     for rel in DATA:
         copy_missing(source / rel, probe / rel)
+    migrate_overlay_settings(old, root)
     config = profile(source)
     if not config.exists():
         previous = source / "companion.py"

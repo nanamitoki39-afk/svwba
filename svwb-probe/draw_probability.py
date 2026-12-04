@@ -2,23 +2,29 @@
 import math
 
 
-def remaining_groups(rows, name_of):
+def remaining_groups(rows, name_of, *, stable_art=False):
     """Merge alternate art IDs with the same displayed card name."""
     groups = {}
+    art_keys = {}
     for row in rows:
         try:
             cid, count = int(row[0]), int(row[2])
         except (ValueError, TypeError, IndexError, OverflowError):
             continue
-        if count <= 0:
+        if count <= 0 and not stable_art:
             continue
         name = name_of(cid)
         key = name if name else cid
-        if key in groups:
-            groups[key][1] += count
-        else:
-            groups[key] = [cid, count]
-    return [(cid, count) for cid, count in groups.values()]
+        group = groups.setdefault(key, [cid, 0])
+        group[1] += max(0, count)
+        if stable_art:
+            # Prefer an original deck card over alternate art generated mid-game.
+            # A copy reaching zero does not change the surviving row's art or sort key.
+            art_key = (not row[1], cid)
+            if key not in art_keys or art_key < art_keys[key]:
+                art_keys[key] = art_key
+                group[0] = cid
+    return [(cid, count) for cid, count in groups.values() if count > 0]
 
 
 def probability_text(count, remaining):

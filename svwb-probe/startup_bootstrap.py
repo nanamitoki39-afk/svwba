@@ -104,6 +104,10 @@ def prepare_again():
 
 
 def main(verified=False, preparing_file=None):
+    if os.environ.get("SVWB_GAME_AUTOSTART") == "1":
+        import singleton
+        if singleton.exists("SvwbConsole"):
+            return 0
     started = time.perf_counter()
     if not verified and not valid():
         prepare_again()

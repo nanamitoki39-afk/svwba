@@ -41,7 +41,7 @@ import meta_client
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
-GAME = os.path.join(PKG, "dsh-shadowverse-huanjing")
+GAME = os.path.join(PKG, "shadowverseworldbyd")
 TOOLS = os.path.join(GAME, "tools")
 LIVE = os.path.join(GAME, "shots", "live")
 LOGS = os.path.join(HERE, "logs")
@@ -611,7 +611,7 @@ class SettingsDialog:
                            highlightthickness=0).pack(side="left")
         return v
 
-    def buttons(self, on_apply, label="应用并重启"):
+    def buttons(self, on_apply, label="应用并重启", *, cancel=True):
         if not hasattr(self, "_settings_canvas"):
             tk.Frame(self.w, bg=RULE, height=1).pack(fill="x", padx=16, pady=(6, 0))
         bar = tk.Frame(self.w, bg=BG)
@@ -624,10 +624,11 @@ class SettingsDialog:
                   activebackground=GOLD_HI, activeforeground="#000000",
                   relief="flat", bd=0, padx=12, pady=5, font=self.f_s,
                   cursor="hand2").pack(side="right")
-        tk.Button(bar, text="取消", command=self.w.destroy, bg=BTN, fg=FG,
-                  activebackground=BTN_HI, activeforeground="#ffffff",
-                  relief="flat", bd=0, padx=12, pady=5, font=self.f_s,
-                  cursor="hand2").pack(side="right", padx=6)
+        if cancel:
+            tk.Button(bar, text="取消", command=self.w.destroy, bg=BTN, fg=FG,
+                      activebackground=BTN_HI, activeforeground="#ffffff",
+                      relief="flat", bd=0, padx=12, pady=5, font=self.f_s,
+                      cursor="hand2").pack(side="right", padx=6)
     def _fit(self):
         """
         内容比固定尺寸高/宽时自动长高加宽。
@@ -753,6 +754,9 @@ class App:
         self.title = tk.Label(head, text="影之诗助手", bg=BG, fg=GOLD_HI,
                               font=self.f_t, anchor="w", cursor="fleur")
         self.title.pack(side="left")
+        import release_update
+        version_label = tk.Label(head, text=release_update.installed_tag(), bg=BG, fg=GOLD2, font=self.f_s)
+        version_label.pack(side="left", padx=(8, 0))
         # 自绘最小化按钮：无边框窗口没有系统标题栏，
         # 直接 iconify 无效，所以由 _minimize_to_taskbar 临时去掉无边框再最小化。
         self.min_btn = tk.Button(head, text="—", command=self._minimize_to_taskbar,
@@ -773,8 +777,6 @@ class App:
 
         vrow = tk.Frame(self.pad, bg=BG)
         vrow.pack(fill="x", padx=12, pady=(1, 2))
-        tk.Label(vrow, text="v1.1.5.1  控制台", bg=BG, fg=GOLD2,
-                 font=self.f_s).pack(side="left")
         tk.Button(vrow, text="⚙ 设置", command=self.open_console_settings,
                   bg=BG, fg=GOLD, relief="flat", bd=0, padx=6,
                   font=self.f_s, activebackground=BG,
@@ -789,16 +791,8 @@ class App:
                                   bg=BG, fg=GOLD, relief="flat", bd=0, padx=6,
                                   font=self.f_s, activebackground=BG, cursor="hand2")
         update_button.pack(side="left", padx=(6, 0))
-        try:
-            from update_panel import UpdatePanel
-        except ImportError:
-            UpdatePanel = None
-        if UpdatePanel is not None:
-            self.update_panel = UpdatePanel(self.root, update_button)
-        else:
-            # 发行包暂不带自动更新：隐藏入口，其余功能不受影响。
-            self.update_panel = None
-            update_button.pack_forget()
+        from update_panel import UpdatePanel
+        self.update_panel = UpdatePanel(self.root, update_button)
         ui_theme.divider(self.pad).pack(fill="x",padx=14,pady=5)
 
         # ── 模块页签：影之幻境 / 影之诗（2026-10-21）──
@@ -1372,8 +1366,7 @@ class App:
                   font=self.f_s, cursor="hand2").pack(side="right", padx=10, pady=8)
         ui_theme.divider(p).pack(fill="x", padx=14)
         import subtitle_source
-        subtitle_source.build_panel(p, self.f_s, bg=BG2, fg=FG, dim=DIM,
-                                    gold=GOLD, green=GREEN)
+        subtitle_source.build_panel(p, self.f_s, bg=BG2, fg=FG, dim=DIM, gold=GOLD)
         ui_theme.divider(p).pack(fill="x", padx=14)
 
     # ---------------- 卡组（导入卡组码 / 查看 / 切换当前） ----------------
@@ -2940,8 +2933,18 @@ class App:
             tabs[name] = button
 
         dlg.body = pages["通用"]
-        if getattr(self, "update_panel", None) is not None:
-            self.update_panel.populate(dlg, BG, FG, DIM)
+        import game_autostart
+        dlg.section("自动启动")
+        try:
+            autostart_enabled = game_autostart.enabled()
+        except OSError:
+            autostart_enabled = False
+        autostart = dlg.check("启动影之诗时自动打开助手", "game_autostart", autostart_enabled)
+        tk.Label(dlg.body, text="支持国服电脑端和 Steam 版，开启后随 Windows 登录在后台检测。",
+                 bg=BG, fg=DIM, font=dlg.f_s, wraplength=420, justify="left"
+                 ).pack(anchor="w", pady=(2, 6))
+        update_panel = getattr(self, "update_panel", None)
+        save_update = update_panel.populate(dlg, BG, FG, DIM) if update_panel else None
         dlg.body = pages["外观"]
 
         def live_alpha(v):
@@ -3180,6 +3183,17 @@ class App:
 
         def apply():
             nonlocal saved_theme
+            if save_update:
+                if save_update() is None:
+                    return
+                update_panel._automatic()
+            if autostart.get() != autostart_enabled:
+                try:
+                    game_autostart.set_enabled(autostart.get())
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"自动启动设置失败：{exc}")
+                    messagebox.showerror("自动启动", "无法更新 Windows 启动项。", parent=dlg.w)
+                    return
             cs["theme"] = theme_var.get()
             cs["consoleAlpha"] = round(float(dlg.vars["console_alpha"].get()), 2)
             cs["font_size"] = int(round(dlg.vars["console_font"].get()))
@@ -3411,14 +3425,17 @@ def main(root=None, splash=None, on_ready=None):
         already_running = not singleton.acquire("SvwbConsole")
     except Exception:
         already_running = False
+    auto_launch = os.environ.pop("SVWB_GAME_AUTOSTART", "") == "1"
     if already_running:
         if splash is not None:
             splash.finish(root.quit)
             root.mainloop()
-        request_console_show()
+        if not auto_launch:
+            request_console_show()
         if on_ready is not None:
             on_ready()
-        print("控制台已经在运行，正在显示现有窗口")
+        if not auto_launch:
+            print("控制台已经在运行，正在显示现有窗口")
         return 0
     try:
         import parent_guard
@@ -3457,6 +3474,8 @@ def main(root=None, splash=None, on_ready=None):
             from page_artwork import show_console
             show_console(root)
             root.protocol("WM_DELETE_WINDOW", app.on_close)
+            from update_panel import show_startup_announcement
+            root.after_idle(lambda: show_startup_announcement(root, SettingsDialog, BG, FG))
         if on_ready is not None:
             on_ready()
         elapsed = time.perf_counter() - globals().get("_launch_started", time.perf_counter())

@@ -19,7 +19,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
-GAME = os.path.join(PKG, "dsh-shadowverse-huanjing")
+GAME = os.path.join(PKG, "shadowverseworldbyd")
 
 MAX_AGE_HOURS = 2.0
 IMG_EXT = (".png", ".jpg", ".jpeg", ".webp")

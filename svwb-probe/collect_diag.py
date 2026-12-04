@@ -35,7 +35,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                       # 包根
-GAME = os.path.join(ROOT, "dsh-shadowverse-huanjing")
+GAME = os.path.join(ROOT, "shadowverseworldbyd")
 LIVE = os.path.join(GAME, "shots", "live")
 LOGS = os.path.join(HERE, "logs")
 LIMIT = 2 * 1024 * 1024                            # 单文件最多 2MB
@@ -45,7 +45,7 @@ def _load_version():
         with open(p, encoding="utf-8") as fh:
             return "v" + fh.read().strip()
     except Exception:
-        return "v1.1.5.1"
+        return "版本未知"
 
 
 VERSION = _load_version()

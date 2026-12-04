@@ -3,7 +3,7 @@ import ctypes
 import json
 from pathlib import Path
 
-FILE = Path(__file__).resolve().parent.parent / "dsh-shadowverse-huanjing/shots/live/overlay-settings.json"
+FILE = Path(__file__).resolve().parent.parent / "shadowverseworldbyd/shots/live/overlay-settings.json"
 DISPLAY = "display"
 COMPOSITE = "composite"
 

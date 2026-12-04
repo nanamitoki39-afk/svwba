@@ -601,6 +601,7 @@ def live_read(pid, profile=None):
     try:
         deck_monitor = Monitor(pid)
         game_deck = None
+        opening_view = opening_selection = None
         birth = process_identity(handle)
         if profile is None:
             try:
@@ -627,6 +628,8 @@ def live_read(pid, profile=None):
             nonlocal idle_key, idle_written
             selected = (deck_monitor.opening_selection() if flags.get("opening")
                         else deck_monitor.current_selection())
+            if flags.get("opening") and selected is None:
+                selected = opening_selection
             key = (flags, selected)
             now = time.monotonic()
             if key == idle_key and now - idle_written < 2:
@@ -655,6 +658,7 @@ def live_read(pid, profile=None):
                     deck_monitor.view = int(profile["view"], 16)
                     if result_state["ended_for"] != int(profile["view"], 16):
                         deck_monitor.finish_battle()
+                        opening_view = opening_selection = None
                         result_state["ended_for"] = int(profile["view"], 16)
                         win = read_result(handle, profile, result_state.get("lives"))
                         if win is not None:
@@ -677,6 +681,9 @@ def live_read(pid, profile=None):
                 elif phase == "mulligan":
                     deck_monitor.note_opening()
                     view = int(profile["view"], 16)
+                    if opening_view != view:
+                        opening_view, opening_selection = view, None
+                    opening_selection = deck_monitor.opening_selection() or opening_selection
                     try:
                         opening_deck = deck_monitor.take_for_opening(handle, view, {})
                         if opening_deck:
@@ -730,6 +737,7 @@ def live_read(pid, profile=None):
                     print("国际服：已连接当前展示层 " + profile["view"], flush=True)
             if sample is not None:
                 idle_key = None
+                result_state["ended_for"] = None
                 valid = time.monotonic()
                 if observed_view != profile["view"]:
                     opponent.clear()
@@ -737,6 +745,9 @@ def live_read(pid, profile=None):
                     deck_key = None
                     game_deck = None
                 view = int(observed_view, 16)
+                if opening_view != view:
+                    opening_view, opening_selection = view, None
+                opening_selection = deck_monitor.opening_selection() or opening_selection
                 if game_deck is None:
                     try:
                         game_deck = deck_monitor.take_for_opening(
@@ -748,6 +759,8 @@ def live_read(pid, profile=None):
                 deck_monitor.view = view
                 if game_deck is not None:
                     sample["constructedDeck"] = game_deck
+                elif opening_selection is not None:
+                    sample["gameSelection"] = opening_selection
                 opponent.observe(sample)
                 result_state["lives"] = read_lives(handle, profile)
                 ledger._track_deck_cards(state, sample)

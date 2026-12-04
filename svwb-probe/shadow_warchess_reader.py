@@ -34,7 +34,7 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CARDS_JSON = os.path.join(HERE, "..", "dsh-shadowverse-huanjing", "lib", "knowledge", "cards.json")
+CARDS_JSON = os.path.join(HERE, "..", "shadowverseworldbyd", "lib", "knowledge", "cards.json")
 
 k32 = C.WinDLL("kernel32", use_last_error=True)
 psapi = C.WinDLL("psapi", use_last_error=True)

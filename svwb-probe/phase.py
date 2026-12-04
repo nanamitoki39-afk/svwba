@@ -25,7 +25,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOOLS = os.path.join(os.path.dirname(HERE), "dsh-shadowverse-huanjing", "tools")
+TOOLS = os.path.join(os.path.dirname(HERE), "shadowverseworldbyd", "tools")
 if TOOLS not in sys.path:
     sys.path.insert(0, TOOLS)
 

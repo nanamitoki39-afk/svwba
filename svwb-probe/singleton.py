@@ -42,13 +42,19 @@ def acquire(name, *, strict=False):
         # 拿不到 API 就放行，不要因为锁把功能卡死
         return True
 
-def frida_running():
-    """查询全局读取器锁，不创建锁，也不依赖快照是否新鲜。"""
-    h = _kernel32.OpenMutexW(0x00100000, False, r"Global\SvwbFrida")
+def exists(name):
+    """Check a named instance lock without creating it."""
+    key = name if name.startswith("Global\\") else "Global\\" + name
+    h = _kernel32.OpenMutexW(0x00100000, False, key)
     if not h:
         return ctypes.get_last_error() == 5
     _kernel32.CloseHandle(h)
     return True
+
+
+def frida_running():
+    """查询全局读取器锁，不创建锁，也不依赖快照是否新鲜。"""
+    return exists("SvwbFrida")
 
 
 def release(name):

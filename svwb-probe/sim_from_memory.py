@@ -25,7 +25,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
-TOOLS = os.path.join(PKG, "dsh-shadowverse-huanjing", "tools")
+TOOLS = os.path.join(PKG, "shadowverseworldbyd", "tools")
 sys.path.insert(0, HERE)
 sys.path.insert(0, TOOLS)
 
@@ -69,7 +69,7 @@ def apply_empty_rule(player, opponent):
             "rule": "me_empty"}
 
 
-def build_battle(players):
+def build_battle(players, *, handle=None):
     """把内存读数转成引擎输入"""
     me = next((p for p in players if p.get("side") == "我方"), None)
     op = next((p for p in players if p.get("side") == "对方"), None)
@@ -85,31 +85,12 @@ def build_battle(players):
                 "health": max(1, int(c.get("life") or 1)),
                 "star": max(1, int(c.get("star") or 1)),
             })
-        # 主战者光环：给引擎用（召唤出来的随从要按条件吃加成）
-        # **双方都要**：对方的光环同样影响战局（用户要求算进胜率）
-        _auras = []
-        _side_key = "player" if p.get("side") == "我方" else "opponent"
-        try:
-            import watch_mem as _W
-            for e in (_W._LEADER_EFFECTS or []):
-                if (e.get("side") or "player") != _side_key:
-                    continue
-                c = e.get("cond")
-                if not c:
-                    c = _W._aura_condition(e.get("desc") or "")
-                    # desc 已经不含数值了，数值要用条目自己的字段
-                    c = dict(c, atk=int(e.get("atk") or 0), hp=int(e.get("hp") or 0))
-                _auras.append({"tribe": c.get("tribe"),
-                               "maxStar": c.get("maxStar"),
-                               # 按卡名的光环（僵尸光环）必须带 name，
-                               # 否则引擎会当成"所有随从 +N/+N"
-                               "name": c.get("name"),
-                               "atk": int(c.get("atk") or 0),
-                               "hp": int(c.get("hp") or 0)})
-        except Exception:
-            _auras = []
+        auras = []
+        if handle is not None:
+            from watch_mem import prediction_auras
+            auras = prediction_auras(handle, p)
 
-        return {"auras": _auras,
+        return {"auras": auras,
                 "hp": max(1, int(p.get("life") or 1)),
                 "level": max(1, int(p.get("grade") or 1)),
                 # 主战者技能要用：加能力的效果读不到面板，只能靠它补
@@ -155,13 +136,18 @@ def render(battle, res):
             print(f"              （范围 {lo}~{hi} 点）")
 
 
-def feed_overlay(res):
+def feed_overlay(res, *, writer=None):
     try:
-        import overlay_feed as FEED
-        FEED.write({
+        if writer is None:
+            import overlay_feed as FEED
+            writer = FEED.update
+        return writer({
+            "phase": "battle",
             "win": res["win"], "loss": res["loss"], "draw": res["draw"],
             "damageDist": res.get("damageDist") or {},
             "detail": res.get("detail") or "",
+            "auraEstimate": bool(res.get("auraEstimate")),
+            "updatedAt": time.strftime("%H:%M:%S"),
             "note": "✓ 内存读取" if not res.get("rule") else "空场规则",
         })
     except Exception as e:
@@ -202,7 +188,7 @@ def main():
     if "error" in snap:
         print(f"[!] {snap['error']}")
         return 2
-    battle = build_battle(snap.get("players") or [])
+    battle = build_battle(snap.get("players") or [], handle=h)
     if not battle:
         print("[!] 没读到双方玩家")
         return 2
@@ -230,8 +216,11 @@ def main():
     else:
         win = int(round(wr or 0))
         loss, draw = 100 - win, 0
+    estimated_aura = any(a.get("uncertain") for side in ("player", "opponent")
+                         for a in battle[side]["auras"])
     res = {"win": win, "loss": loss, "draw": draw,
-           "damageDist": {}, "detail": ""}
+           "damageDist": {}, "detail": "部分光环数值待确认，按已知最低加成模拟" if estimated_aura else "",
+           "auraEstimate": estimated_aura}
     dmg = raw.get("damage") or {}
     for key, label in (("toOpponent", "toOpponent"), ("toPlayer", "toPlayer")):
         dobj = dmg.get(key) if isinstance(dmg, dict) else None

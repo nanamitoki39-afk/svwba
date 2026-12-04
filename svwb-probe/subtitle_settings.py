@@ -260,6 +260,12 @@ class StyleDialog:
                        selectcolor=SELECT, activebackground=BG2,
                        activeforeground=FG, font=self.f_s).pack(anchor="w", pady=5)
 
+        self._section("字幕来源与授权")
+        from subtitle_source import build_attribution
+        credits = tk.Frame(self.body, bg=BG)
+        credits.pack(fill="x", pady=(4, 6))
+        build_attribution(credits, self.f_s, BG, DIM, GOLD, "#6fbf73")
+
         # ---------- 底部按钮 ----------
         tk.Frame(self.w, bg=RULE, height=1).pack(fill="x", padx=16, pady=(4, 0))
         bar = tk.Frame(self.w, bg=BG)

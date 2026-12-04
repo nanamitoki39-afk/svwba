@@ -973,7 +973,7 @@ def read_card_id(h, obj):
     return None
 
 
-def read_special_cards(h, player_obj):
+def read_special_cards(h, player_obj, allowed_ids=None):
     """
     读玩家的 **SpecialCardList**（+0x78）：被认领的光环存在这里
     （ClaimAuraDataAction 会 new 一个 BattleCardBase、用 SpecialCardId 填进去）。
@@ -990,7 +990,7 @@ def read_special_cards(h, player_obj):
             if not isinstance(addr, int):
                 continue
             cid = read_card_id(h, addr)
-            if cid:
+            if cid and (allowed_ids is None or cid in allowed_ids):
                 out.append(cid)
                 continue
             # 光环特殊卡是 new 出来的 BattleCardBase，没有 _buildInfo → CardId 读不到。
@@ -1010,7 +1010,8 @@ def read_special_cards(h, player_obj):
                         continue
                     for k in range(0, len(blob) - 3, 4):
                         v = struct.unpack_from("<i", blob, k)[0]
-                        if 60000000 <= v <= 60100000 or 10000000 <= v <= 10999999:
+                        if (v in allowed_ids if allowed_ids is not None
+                                else 60000000 <= v <= 60100000 or 10000000 <= v <= 10999999):
                             found = v
                             break
                     if found:

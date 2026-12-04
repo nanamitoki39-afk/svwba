@@ -113,7 +113,14 @@ export function normalizeSide(raw, sideName, options = {}) {
       gold: toInt(src.gold, 0),
       evolutionCount: toInt(src.evolutionCount, 0),
       board: followers,
-      auras: Array.isArray(src.auras) ? src.auras.map((a) => ({ tribe: a.tribe || null, maxStar: a.maxStar == null ? null : Number(a.maxStar), atk: Number(a.atk) || 0, hp: Number(a.hp) || 0 })) : [],
+      auras: Array.isArray(src.auras) ? src.auras.filter((a) => a && typeof a === 'object').map((a) => ({
+        name: a.name ? String(a.name) : null,
+        baseCardId: a.baseCardId != null ? String(a.baseCardId) : undefined,
+        tribe: a.tribe ? normalizeTribe(a.tribe) : null,
+        maxStar: a.maxStar == null ? null : toInt(a.maxStar, null),
+        atk: toInt(a.atk, 0),
+        hp: toInt(a.hp, 0),
+      })) : [],
     },
     warnings,
   }
@@ -149,7 +156,7 @@ export function cloneBattle(battle) {
     gold: side.gold,
     evolutionCount: side.evolutionCount,
     evolutionPoints: side.evolutionPoints,
-    auras: side.auras,          // 主战者光环：召唤出来的随从要吃加成
+    auras: (side.auras || []).map((aura) => ({ ...aura })),
     board: side.board.map((f) => ({
       uid: f.uid,
       name: f.name,
@@ -197,16 +204,19 @@ function hasAbility(f, id) {
 
 /** 当前可被选为目标的随从 */
 function targetPool(defender, rules) {
-  const alive = living(defender.board)
-  if (alive.length === 0) return []
-  let pool = alive
-  if (rules.targeting.respectStealth) {
-    const visible = alive.filter((f) => !hasAbility(f, 'stealth'))
-    if (visible.length > 0) pool = visible
-  }
-  if (rules.targeting.guardFirst) {
-    const guards = pool.filter((f) => hasAbility(f, 'guard'))
-    if (guards.length > 0) pool = guards
+  const { respectStealth, guardFirst } = rules.targeting
+  const pool = []
+  let best = -1
+  for (const f of defender.board) {
+    if (!f.alive || f.hp <= 0) continue
+    const visible = !respectStealth || !hasAbility(f, 'stealth')
+    const priority = (visible ? 2 : 0) + (guardFirst && hasAbility(f, 'guard') ? 1 : 0)
+    if (priority < best) continue
+    if (priority > best) {
+      pool.length = 0
+      best = priority
+    }
+    pool.push(f)
   }
   return pool
 }
@@ -225,12 +235,11 @@ function pickTarget(board, rules, rng) {
 
 /**
  * 施加伤害并处理屏障 / 毁灭 / 死亡触发。
- * 返回 { dealt, lethal, blocked }
  */
 function applyDamage(target, amount, context) {
   const { rules, hooks, attacker, sideKey, round } = context
   const push = makeLogSink(context.log)
-  if (!target || !target.alive) return { dealt: 0, lethal: false, blocked: false }
+  if (!target || !target.alive) return
 
   // 毁灭：无视剩余生命值直接击杀，且**无视屏障**
   const destroy = !!(attacker && rules.combat.destroyAlwaysLethal && hasAbility(attacker, 'destroy'))
@@ -238,14 +247,14 @@ function applyDamage(target, amount, context) {
   if (!destroy && hasAbility(target, 'ward') && rules.combat.wardBlocksOneHit && !target.wardUsed) {
     // 屏障抵挡**第一次伤害，即使伤害为 0**；被抵挡的这次不算「造成伤害」
     target.wardUsed = true
-    push({
+    if (push !== noLog) push({
       t: 'ward', round, target: target.name,
       attacker: attacker ? attacker.name : null,
       incoming: Math.max(0, amount),
       blocked: true,
       countedAsDamage: false,
     })
-    return { dealt: 0, lethal: false, blocked: true }
+    return
   }
   if (destroy && hasAbility(target, 'ward') && rules.combat.destroyBypassesWard && !target.wardUsed) {
     // 屏障被毁灭直接击穿：消耗掉屏障，但本次击杀照常成立
@@ -257,25 +266,24 @@ function applyDamage(target, amount, context) {
   target.hp -= dealt
   const lethal = target.hp <= 0
   if (lethal) target.hp = 0
-  push({ t: 'damage', round, from: attacker ? attacker.name : null, to: target.name, dealt, lethal, destroy })
+  if (push !== noLog) push({ t: 'damage', round, from: attacker ? attacker.name : null, to: target.name, dealt, lethal, destroy })
 
   if (hooks && typeof hooks.onDamage === 'function') {
     hooks.onDamage({ target, attacker, dealt, lethal, state: context.state, rules, rng: context.rng, log: push })
   }
-  return { dealt, lethal, blocked: false }
 }
 
 /** 清理死亡随从并触发 onDeath（谢幕曲） */
 function reapDeaths(state, round, hooks, rng, log) {
   const push = makeLogSink(log)
-  const dead = []
+  const dead = push === noLog ? null : []
   for (const key of ['player', 'opponent']) {
     const side = state[key]
     for (const f of side.board) {
       if (f.alive && f.hp <= 0) {
         f.alive = false
         f.hp = 0
-        dead.push(f)
+        dead?.push(f)
         // 谢幕曲：被破坏时触发；被「消失」而离场时不应触发（由调用方保证不入此分支）
         if (hooks && typeof hooks.onDeath === 'function') {
           hooks.onDeath({ follower: f, side: key, state, rng, log: push, round, timing: 'lastWord' })
@@ -289,8 +297,7 @@ function reapDeaths(state, round, hooks, rng, log) {
       }
     }
   }
-  if (dead.length > 0) push({ t: 'deaths', round, names: dead.map((f) => f.name) })
-  return dead
+  if (dead?.length) push({ t: 'deaths', round, names: dead.map((f) => f.name) })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -302,10 +309,12 @@ function reapDeaths(state, round, hooks, rng, log) {
  * 早期版本在 applyEvolutions -> applyEvolutionToFollower 之间传错了类型，导致
  * `log.push is not a function`，这里做一次性收敛。
  */
+const noLog = () => {}
+
 function makeLogSink(log) {
   if (typeof log === 'function') return log
   if (Array.isArray(log)) return (entry) => log.push(entry)
-  return () => { }
+  return noLog
 }
 
 /**
@@ -472,6 +481,7 @@ export function applyEvolutions(state, rules, hooks, log) {
     }
     let budget = evolvePoints * perPoint
     let superBudget = superPoints
+    if (budget <= 0 && superBudget <= 0) continue
 
     let candidates = side.board
       .filter((f) => f.capacity !== true && (f.canEvolve !== false) && !f.isEvolved && f.alive && f.hp > 0)
@@ -559,24 +569,22 @@ function performAttack(attacker, sideKey, state, rules, hooks, rng, round, log) 
   const enemyKey = sideKey === 'A' ? 'opponent' : 'player'
   const defender = state[enemyKey]
 
-  if (!attacker.alive || attacker.hp <= 0) return { verdict: 'skipped', hits: 0 }
+  if (!attacker.alive || attacker.hp <= 0) return 0
   if (hasAbility(attacker, 'cannotAttack')) {
     push({ t: 'skip', round, who: attacker.name, why: 'cannotAttack' })
-    return { verdict: 'skipped', hits: 0 }
+    return 0
   }
-  if (living(defender.board).length === 0) return { verdict: 'skipped', hits: 0 }
-
   const target = pickTarget(defender, rules, rng)
-  if (!target) return { verdict: 'skipped', hits: 0 }
+  if (!target) return 0
 
   // 攻击力为 0 的随从：在确定「它攻击了谁」之后再判定。
   // 这样屏障仍然会被这次（0 点）伤害消耗掉 —— 实机规则：屏障抵挡第一次伤害，即使伤害是 0。
   if (rules.combat.requirePositiveAttack && attacker.attack <= 0) {
     push({ t: 'skip', round, who: attacker.name, why: 'attack<=0' })
-    return { verdict: 'skipped', hits: 0 }
+    return 0
   }
 
-  push({ t: 'attack', round, who: attacker.name, side: sideKey, target: target.name, timing: 'attack' })
+  if (push !== noLog) push({ t: 'attack', round, who: attacker.name, side: sideKey, target: target.name, timing: 'attack' })
   if (hooks && typeof hooks.onAttack === 'function') {
     hooks.onAttack({ attacker, target, side: sideKey, state, rules, rng, log: push, round })
   }
@@ -648,15 +656,15 @@ function performAttack(attacker, sideKey, state, rules, hooks, rng, round, log) 
   }
 
   reapDeaths(state, round, hooks, rng, push)
-  return { verdict: 'acted', hits }
+  return hits
 }
 
 function decideOutcome(state, rules) {
-  const aAlive = living(state.player.board).length
-  const bAlive = living(state.opponent.board).length
-  if (aAlive > 0 && bAlive === 0) return { winner: 'A', reason: 'wipe' }
-  if (bAlive > 0 && aAlive === 0) return { winner: 'B', reason: 'wipe' }
-  if (aAlive === 0 && bAlive === 0) return { winner: 'draw', reason: 'mutual-wipe' }
+  const aAlive = state.player.board.some((f) => f.alive && f.hp > 0)
+  const bAlive = state.opponent.board.some((f) => f.alive && f.hp > 0)
+  if (aAlive && !bAlive) return { winner: 'A', reason: 'wipe' }
+  if (bAlive && !aAlive) return { winner: 'B', reason: 'wipe' }
+  if (!aAlive && !bAlive) return { winner: 'draw', reason: 'mutual-wipe' }
   return null
 }
 
@@ -690,24 +698,16 @@ export function simulateOnce(battle, options = {}) {
   const rng = options.rng || new Prng(rules.rng.seed)
   const hooks = options.hooks || {}
   const state = cloneBattle(battle)
+  hooks.beginTrial?.(state)
 
-  // 每次模拟重置运行期字段（允许复用同一份输入对象反复模拟）
-  for (const key of ['player', 'opponent']) {
-    for (const f of state[key].board) {
-      f.hp = f.health
-      f.alive = f.health > 0
-      f.wardUsed = false
-      f.summonedRound = 0
-    }
-  }
-
-  const starSumOf = (side) => side.board.reduce((s, f) => s + (Number(f.star) || 1), 0)
-  const startCount = { A: state.player.board.length, B: state.opponent.board.length }
-
-  const log = []
-  const logLimit = Number.isFinite(options.logLimit) ? options.logLimit : 500
   const keepLog = !!options.withLog
-  const pushLog = (entry) => { if (keepLog && log.length < logLimit) log.push(entry) }
+  const detailed = keepLog || !options.summaryOnly
+  const starSumOf = (side) => side.board.reduce((s, f) => s + (Number(f.star) || 1), 0)
+  const startCount = detailed ? { A: state.player.board.length, B: state.opponent.board.length } : null
+
+  const log = keepLog ? [] : null
+  const logLimit = Number.isFinite(options.logLimit) ? options.logLimit : 500
+  const pushLog = keepLog ? (entry) => { if (log.length < logLimit) log.push(entry) } : noLog
 
   // 进化 / 超进化：按主战者的进化点自动强化（+2/+2 或 +3/+3）
   const evolutions = applyEvolutions(state, rules, hooks, pushLog)
@@ -735,18 +735,19 @@ export function simulateOnce(battle, options = {}) {
 
   let outcome = decideOutcome(state, rules)
   let round = 0
-  const attackCounts = new Map()
+  const attackCounts = detailed ? new Map() : null
 
   /** 取本方本轮行动者快照：新召唤/复活的随从不在本轮行动（疾驰可例外） */
   const actorSnapshot = (sideKey, roundNo) => {
     const self = state[SIDE_KEYS[sideKey]]
-    const actors = living(self.board).filter((f) => {
+    const actors = self.board.filter((f) => {
+      if (!f.alive || f.hp <= 0) return false
       if (hasAbility(f, 'cannotAttack')) return true // 仍需占用一次行动（日志里体现为 skip）
       if (rules.turn.attackOrderSnapshot) return !(f.summonedRound >= roundNo)
       if (f.summonedRound >= roundNo && !hasAbility(f, 'rush')) return false
       return true
     })
-    return rules.turn.inSideOrder === 'reverse' ? actors.slice().reverse() : actors
+    return rules.turn.inSideOrder === 'reverse' ? actors.reverse() : actors
   }
 
   while (!outcome && round < rules.end.maxRounds) {
@@ -757,8 +758,8 @@ export function simulateOnce(battle, options = {}) {
       for (const sideKey of sequence) {
         for (const actor of actorSnapshot(sideKey, round)) {
           if (!actor.alive || actor.hp <= 0) continue
-          const verdict = performAttack(actor, sideKey, state, rules, hooks, rng, round, pushLog)
-          if (verdict.verdict === 'acted') attackCounts.set(actor.uid, (attackCounts.get(actor.uid) || 0) + verdict.hits)
+          const hits = performAttack(actor, sideKey, state, rules, hooks, rng, round, pushLog)
+          if (attackCounts && hits) attackCounts.set(actor.uid, (attackCounts.get(actor.uid) || 0) + hits)
           outcome = decideOutcome(state, rules)
           if (outcome) break
         }
@@ -768,34 +769,19 @@ export function simulateOnce(battle, options = {}) {
     }
 
     // 交替行动：先手方第 1 个 → 后手方第 1 个 → 先手方第 2 个 → …
-    const queues = new Map()
-    const cursors = new Map()
-    for (const sideKey of sequence) {
-      queues.set(sideKey, actorSnapshot(sideKey, round))
-      cursors.set(sideKey, 0)
-    }
-    const takeNext = (sideKey) => {
-      const queue = queues.get(sideKey)
-      let cursor = cursors.get(sideKey)
-      while (cursor < queue.length) {
-        const candidate = queue[cursor]
-        cursor += 1
-        cursors.set(sideKey, cursor)
-        if (candidate.alive && candidate.hp > 0) return candidate
-      }
-      cursors.set(sideKey, cursor)
-      return null
-    }
-
-    let pending = true
-    while (pending && !outcome) {
-      pending = false
-      for (const sideKey of sequence) {
-        const actor = takeNext(sideKey)
+    const queues = [actorSnapshot(sequence[0], round), actorSnapshot(sequence[1], round)]
+    const cursors = [0, 0]
+    while (!outcome && (cursors[0] < queues[0].length || cursors[1] < queues[1].length)) {
+      for (let i = 0; i < queues.length; i++) {
+        const queue = queues[i]
+        let actor
+        while (cursors[i] < queue.length) {
+          const candidate = queue[cursors[i]++]
+          if (candidate.alive && candidate.hp > 0) { actor = candidate; break }
+        }
         if (!actor) continue
-        pending = true
-        const verdict = performAttack(actor, sideKey, state, rules, hooks, rng, round, pushLog)
-        if (verdict.verdict === 'acted') attackCounts.set(actor.uid, (attackCounts.get(actor.uid) || 0) + verdict.hits)
+        const hits = performAttack(actor, sequence[i], state, rules, hooks, rng, round, pushLog)
+        if (attackCounts && hits) attackCounts.set(actor.uid, (attackCounts.get(actor.uid) || 0) + hits)
         outcome = decideOutcome(state, rules)
         if (outcome) break
       }
@@ -809,6 +795,17 @@ export function simulateOnce(battle, options = {}) {
   const damageTo = { A: 0, B: 0 }
   if (outcome.winner === 'A') damageTo.B = damageFromSurvivors(survivorsA, rules, state.player)
   else if (outcome.winner === 'B') damageTo.A = damageFromSurvivors(survivorsB, rules, state.opponent)
+
+  const result = {
+    winner: outcome.winner,
+    reason: outcome.reason,
+    rounds: round,
+    firstSide: order.firstSide,
+    firstReason: order.reason,
+    damageTo,
+    survivors: { A: survivorsA.length, B: survivorsB.length },
+  }
+  if (!detailed) return result
 
   const perFollower = []
   for (const key of ['A', 'B']) {
@@ -831,14 +828,8 @@ export function simulateOnce(battle, options = {}) {
   }
 
   return {
-    winner: outcome.winner, // 'A' | 'B' | 'draw'
-    reason: outcome.reason,
-    rounds: round,
-    firstSide: order.firstSide,
-    firstReason: order.reason,
+    ...result,
     firstDetail: order.detail,
-    damageTo, // 对 A / B 主战者造成的伤害（0 表示未被击败）
-    survivors: { A: survivorsA.length, B: survivorsB.length },
     stars: { A: starSumOf(state.player), B: starSumOf(state.opponent) },
     heroHp: { A: state.player.hp, B: state.opponent.hp },
     evolutions: evolutions.map((e) => ({ side: e.side, name: e.follower.name, mode: e.mode })),

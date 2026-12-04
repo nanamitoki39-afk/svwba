@@ -29,7 +29,7 @@ NAMES_PATH = os.path.join(HERE, "gamedata", "sv_card_names.json")
 META_PATH = os.path.join(HERE, "gamedata", "sv_card_meta.json")
 # dsh 解包卡表作为备用来源；它只有部分卡，但能覆盖助手卡表缺失的条目。
 DSH_CARDS_PATH = os.path.join(os.path.dirname(HERE),
-                              "dsh-shadowverse-huanjing", "lib", "knowledge", "cards.json")
+                              "shadowverseworldbyd", "lib", "knowledge", "cards.json")
 USER_DECK_PATH = os.path.join(HERE, "gamedata", "user_deck.json")
 # 测试/排查时指到临时副本，避免和常驻读取抢同一个文件
 LIVE_PATH = os.environ.get("SVWB_LIVE") or os.path.join(
@@ -93,14 +93,15 @@ def load_meta():
 
 
 def _deck_file_key():
-    paths = (os.path.join(HERE, "gamedata", "user_decks.json"), USER_DECK_PATH)
+    from constructed_decks import PATH
+    paths = (PATH, USER_DECK_PATH)
     out = []
     for path in paths:
         try:
             st = os.stat(path)
-            out.append((st.st_mtime_ns, st.st_size))
+            out.append((path, st.st_mtime_ns, st.st_size, st.st_ino))
         except OSError:
-            out.append(None)
+            out.append((path, None))
     return tuple(out)
 
 
@@ -110,10 +111,9 @@ def _refresh_deck_file_cache():
     with _DECK_FILE_LOCK:
         if key == _DECK_FILE_CACHE["key"]:
             return
-        from constructed_decks import load
-        path = os.path.join(HERE, "gamedata", "user_decks.json")
+        from constructed_decks import PATH, load
         try:
-            data = load(path, legacy_path=USER_DECK_PATH)
+            data = load(PATH, legacy_path=USER_DECK_PATH)
         except (OSError, ValueError):
             return
         _DECK_FILE_CACHE.update(key=key, decks=data['decks'], active=data.get('active') or '',
@@ -504,13 +504,13 @@ def _scan_current_deck(sample, hand, played, destroyed):
 _LAST_SNAP = {"data": None, "at": 0.0}
 _LAST_SNAP_LOCK = threading.RLock()
 SNAPSHOT_STALE_SEC = 6.0  # Three missed two-second heartbeats.
+SNAPSHOT_RECONNECT_SEC = 10.0
 
 
 def snapshot(min_refresh=3.0):
     """读常驻读取写出的 logs/deck_live.json，返回记牌器快照。
 
-    读取竞态（frida 正在原子替换文件）或短暂无更新时沿用上一次快照，
-    避免记牌器在「对局列表」和「当前卡组」之间来回闪。
+    短暂重连时保留上一帧。收到结算或确认已回到准备页时立即切换。
     """
     error = None
     try:
@@ -529,16 +529,13 @@ def snapshot(min_refresh=3.0):
             return dict(snap)
         cached = _LAST_SNAP.get("data")
         age = now - _LAST_SNAP.get("at", 0.0)
-        # 只有读取失败/文件替换竞态才沿用缓存；确认文件已过期则视为真实离局。
-        transient = (snap is None or "等待常驻读取" in
-                     str(snap.get("reason") or ""))
-        if transient and cached is not None and age < SNAPSHOT_STALE_SEC:
-            return dict(cached)
+        if (snap is None or snap.get("read_gap")) and cached is not None and age < SNAPSHOT_RECONNECT_SEC:
+            return dict(cached, handStale=True)
         _LAST_SNAP.update(data=None, at=0.0)
         if snap is None:
             return {"in_battle": False,
                     "reason": "等待常驻读取（logs/deck_live.json）"}
-        return snap
+        return {key: value for key, value in snap.items() if key != "read_gap"}
 
 
 def _full_deck_cards(deck):
@@ -560,18 +557,27 @@ def _snapshot_impl(min_refresh=3.0, *, live=None, allow_scan=True):
         except Exception:
             # 读到半写 JSON、文件被替换或瞬时 IO 错误时由 snapshot() 返回缓存。
             return None
-    age = time.time() - float(s.get("at") or 0) / 1000.0
+    if not isinstance(s, dict):
+        return None
+    try:
+        at = int(s.get("at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    age = time.time() - at / 1000.0
+    if age < -2:
+        return None
     if age >= SNAPSHOT_STALE_SEC:
-        return {"in_battle": False, "reason": "等待实时读取重新连接"}
+        return {"in_battle": False, "reason": "等待实时读取重新连接", "read_gap": True}
     if s.get("ended") or (s.get("idle") and not s.get("opening")):
         selected = s.get("gameSelection")
         cards = _full_deck_cards(selected)
         if cards and isinstance(selected.get("name"), str) and selected["name"].strip():
             return {"in_battle": False, "reason": "游戏当前选中的卡组",
                     "game_selection": {"name": selected["name"], "cards": cards}}
-        return {"in_battle": False, "reason": "等待进入对局"}
+        return {"in_battle": False, "reason": "等待进入对局", "read_gap": not s.get("ended")}
     ready = s.get("handReady", bool(s.get("mulliganDone") or (s.get("turn") or 0) > 0))
     public = {
+        "handStale": bool(s.get("handStale")),
         "opponentPublicHand": s.get("opponentPublicHand") or [],
         "opponentPublicHandUncertain": s.get("opponentPublicHandUncertain") or [],
         "opponentPublicHandUncertainLimit": s.get("opponentPublicHandUncertainLimit", 0),
@@ -585,17 +591,22 @@ def _snapshot_impl(min_refresh=3.0, *, live=None, allow_scan=True):
     detected = s.get("constructedDeck")
     deck_ids = _full_deck_cards(detected)
     deck_source = "game"
-    if deck_ids is None and s.get("opening"):
+    if deck_ids is None and s.get("gameSelection"):
         detected = s.get("gameSelection")
         deck_ids = _full_deck_cards(detected)
         deck_source = "opening"
     if deck_ids is None:
-        import constructed_decks
-        library = constructed_decks.load()
-        key = constructed_decks.current_key(library, fallback=True)
-        detected = next((item for item in library['decks'] if constructed_decks.key(item) == key), None)
+        from constructed_decks import key
+        _refresh_deck_file_cache()
+        with _DECK_FILE_LOCK:
+            chosen = _DECK_FILE_CACHE.get("active_id")
+            source = _DECK_FILE_CACHE.get("active_source")
+            detected = next((item for item in _DECK_FILE_CACHE["decks"] if key(item) == chosen), None)
         deck_ids = _full_deck_cards(detected)
-        deck_source = "selected" if deck_ids is not None else "pending"
+        if deck_ids is None:
+            deck_source = "pending"
+        else:
+            deck_source = "previous" if source == "game" else "selected"
     names_by_id = {}
     snapshot_meta = None
     def name_of(cid):
@@ -608,7 +619,7 @@ def _snapshot_impl(min_refresh=3.0, *, live=None, allow_scan=True):
 
     if not deck_ids:
         # Live cards can still be shown while the complete game deck is unconfirmed.
-        return {"in_battle": True, "deck_source": deck_source, "handReady": ready, "addr": s.get("addr"), "sample_at": s["at"], "deckCount": s.get("deck"), "field": s.get("field"),
+        return {"in_battle": True, "deck_source": deck_source, "handReady": ready, "addr": s.get("addr"), "sample_at": at, "deckCount": s.get("deck"), "field": s.get("field"),
                 "life": s.get("life"), "pp": s.get("pp"), "maxpp": s.get("maxpp"), "enemy": s.get("enemy"), "mulliganDone": bool(s.get("mulliganDone")), "retire": bool(s.get("retire")), "hand": hand, "played": played,
                 "destroyed": destroyed, "total": 0,
                 "remaining": s.get("deck") or 0, "rows": [],
@@ -657,7 +668,8 @@ def _snapshot_impl(min_refresh=3.0, *, live=None, allow_scan=True):
             observed[cid] = max(observed[cid], int(qty))
     evidence = mapped(observed + summons) | in_hand
     if not s.get("returned") and not returns:
-        evidence |= mapped(hand + played) | mapped(hand + destroyed)
+        current_hand = [] if s.get("handStale") else hand
+        evidence |= mapped(current_hand + played) | mapped(current_hand + destroyed)
     remaining = available - evidence
     # 一张原始牌最多占一个位置。按卡名在各异画之间共享上限；
     # 新生成且不在原始牌组里的卡仍按实际洗入的数量统计。
@@ -676,7 +688,7 @@ def _snapshot_impl(min_refresh=3.0, *, live=None, allow_scan=True):
         remaining.clear()
     rows = [(cid, total[cid], remaining[cid], in_hand[cid]) for cid in sorted(set(total) | set(remaining))]
     return {"in_battle": True, "deck_source": deck_source,
-            "deck_name": str(detected.get("name") or ""), "handReady": ready, "addr": s.get("addr"), "sample_at": s["at"], "deckCount": s.get("deck"), "field": s.get("field"),
+            "deck_name": str(detected.get("name") or ""), "handReady": ready, "addr": s.get("addr"), "sample_at": at, "deckCount": s.get("deck"), "field": s.get("field"),
             "life": s.get("life"), "pp": s.get("pp"), "maxpp": s.get("maxpp"), "enemy": s.get("enemy"), "mulliganDone": bool(s.get("mulliganDone")), "retire": bool(s.get("retire")), "hand": hand, "played": played,
             "destroyed": destroyed, "total": len(deck_ids),
             "remaining": s.get("deck", len(deck_ids)), "rows": rows,

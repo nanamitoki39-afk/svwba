@@ -56,7 +56,7 @@ FONT_FAMILY = "Microsoft YaHei UI"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_STATE_FALLBACK = os.path.join(
     r"C:\Users\33949\Documents\deepseek-harness\default-workspace",
-    "dsh-shadowverse-huanjing", "shots", "live", "overlay.json")
+    "shadowverseworldbyd", "shots", "live", "overlay.json")
 
 
 def _init_console():
@@ -158,8 +158,9 @@ def build_win_line(data):
         if phase == "battle":
             return "战斗进行中 · 结果读取中…"
         return "等待对局开始…"
-    return "胜 %s  ·  败 %s  ·  平 %s" % (
+    line = "胜 %s  ·  败 %s  ·  平 %s" % (
         _pct(win), _pct(data.get("loss")), _pct(data.get("draw")))
+    return line + " · 光环估算" if data.get("auraEstimate") else line
 
 
 def build_damage_text(data, limit=6):
@@ -214,7 +215,7 @@ def default_state_path():
     env = os.environ.get("SHADOWVERSE_LIVE_DIR")
     if env:
         return os.path.join(os.path.expanduser(env), "overlay.json")
-    sibling = os.path.join(os.path.dirname(HERE), "dsh-shadowverse-huanjing",
+    sibling = os.path.join(os.path.dirname(HERE), "shadowverseworldbyd",
                            "shots", "live")
     if os.path.isdir(sibling):
         return os.path.join(sibling, "overlay.json")

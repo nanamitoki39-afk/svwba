@@ -33,37 +33,132 @@ function installReader(domain, P, ga) {
   var nPtr = Memory.alloc(Process.pointerSize);
   var asms = getAssemblies(domain, nPtr);
   var n = nPtr.readInt();
-  function deckOwnerClass() {
-    var ns = Memory.allocUtf8String("Wizard2.Presentation.RandomMatch");
-    var name = Memory.allocUtf8String("RandomMatchPresenter");
-    for (var index = 0; index < n; index++) {
-      var image = asmImage(asms.add(index * Process.pointerSize).readPointer());
-      var owner = classFromName(image, ns, name);
-      if (!owner.isNull()) return owner;
+  function deckClass(namespace, type) {
+    var count = Memory.alloc(Process.pointerSize);
+    var images = getAssemblies(domain, count), total = count.readInt();
+    var ns = Memory.allocUtf8String(namespace), name = Memory.allocUtf8String(type);
+    for (var i = 0; i < total; i++) {
+      var image = asmImage(images.add(i * Process.pointerSize).readPointer());
+      var klass = classFromName(image, ns, name);
+      if (!klass.isNull()) return klass;
     }
     return null;
   }
-  var ownerClass = null;
-  try { ownerClass = deckOwnerClass(); } catch (e) {}
-  send({deck_owner_class: ownerClass ? ownerClass.toString() : null});
-  if (ownerClass) {
-    var deckMethods = ["Awake", "ExecutePostTransitionAsync", "OnChangedBattleType",
-                       "OnChangeMatchingState", "BattleStart"];
-    var deckIter = Memory.alloc(Process.pointerSize), deckMethod;
-    while (!(deckMethod = classGetMethods(ownerClass, deckIter)).isNull()) {
-      if (deckMethods.indexOf(methodGetName(deckMethod).readUtf8String()) < 0) continue;
+
+  function watchDeckMethods(klass, handlers) {
+    function isThis(address) {
+      try { return !address.isNull() && address.readPointer().equals(klass); }
+      catch (e) { return false; }
+    }
+    var iter = Memory.alloc(Process.pointerSize), method;
+    while (!(method = classGetMethods(klass, iter)).isNull()) {
+      let handler = handlers[methodGetName(method).readUtf8String()];
+      if (!handler) continue;
       try {
-        var address = deckMethod.readPointer();
-        if (address.isNull()) continue;
-        let startsMatch = methodGetName(deckMethod).readUtf8String() === "BattleStart";
-        Interceptor.attach(address, {onEnter: function(args) {
-          try {
-            if (stopped || args[0].isNull() || !objClass(args[0]).equals(ownerClass)) return;
-            send({deck_presenter: args[0].toString(), deck_match_start: startsMatch});
-          } catch (e) { }
-        }});
+        var implementation = method.readPointer();
+        if (implementation.isNull()) continue;
+        Interceptor.attach(implementation, {
+          onEnter: function(args) {
+            try {
+              if (stopped) return;
+              // Win64 can put a hidden return buffer before 'this' for UniTask methods.
+              var offset = handler.structResult && !isThis(args[0]) ? 1 : 0;
+              if (!isThis(args[offset])) return;
+              if (handler.enter) handler.enter.call(this, args, offset);
+              this.deckHookMatched = true;
+            } catch (e) { }
+          },
+          onLeave: function(result) {
+            if (this.deckHookMatched && handler.leave) {
+              try { handler.leave.call(this, result); } catch (e) { }
+            }
+          }
+        });
       } catch (e) { }
     }
+  }
+
+  var deckSources = {random: false, practiceModel: false, practiceView: false, practicePresenter: false};
+  var lastPracticeModel = null, lastPracticeDeck = null;
+  var deckHookTimer = null;
+  function refreshDeckHooks() {
+    if (stopped) return;
+    try {
+      if (!deckSources.random) {
+        var ownerClass = deckClass("Wizard2.Presentation.RandomMatch", "RandomMatchPresenter");
+        if (ownerClass) {
+          function presenter(args, offset) {
+            send({deck_presenter: args[offset].toString()});
+          }
+          watchDeckMethods(ownerClass, {
+            Awake: {enter: presenter},
+            ExecutePostTransitionAsync: {structResult: true, enter: presenter},
+            OnChangedBattleType: {enter: presenter},
+            OnChangeMatchingState: {enter: presenter},
+            BattleStart: {enter: function(args) {
+              send({deck_presenter: args[0].toString(), deck_match_start: true});
+            }}
+          });
+          send({deck_owner_class: ownerClass.toString()});
+          deckSources.random = true;
+        }
+      }
+      if (!deckSources.practiceModel) {
+        var practiceModel = deckClass("Wizard2.Presentation.Practice", "PracticeBattleModel");
+        if (practiceModel) {
+          watchDeckMethods(practiceModel, {
+            GetSelectedMyDeck: {
+              enter: function(args) { this.practiceModel = args[0].toString(); },
+              leave: function(result) {
+                lastPracticeModel = this.practiceModel;
+                lastPracticeDeck = result.isNull() ? null : result.toString();
+              }
+            },
+            PracticeBattleStartAsync: {structResult: true, enter: function(args, offset) {
+              var model = args[offset].toString();
+              send({practice_start: {
+                deck: model === lastPracticeModel ? lastPracticeDeck : null,
+                id: args[offset + 1].toInt32(), format: args[offset + 3].toInt32()
+              }});
+            }}
+          });
+          deckSources.practiceModel = true;
+        }
+      }
+      if (!deckSources.practiceView) {
+        var practiceView = deckClass("Wizard2.View", "PracticeBattle");
+        if (practiceView) {
+          function leavingPractice(args, offset) {
+            send({practice_exit: args[offset].toString()});
+          }
+          watchDeckMethods(practiceView, {
+            SetDeckForUser: {
+              enter: function(args) {
+                this.practiceView = args[0].toString();
+                this.practiceSelected = args[1].isNull() ? null : args[1].toString();
+              },
+              leave: function() {
+                send({practice_selection: {view: this.practiceView, deck: this.practiceSelected}});
+              }
+            },
+            PlayHideMotionAsync: {structResult: true, enter: leavingPractice},
+            OnDestroy: {enter: leavingPractice}
+          });
+          deckSources.practiceView = true;
+        }
+      }
+      if (!deckSources.practicePresenter) {
+        var practicePresenter = deckClass("Wizard2.Presentation.Practice", "PracticeBattlePresenter");
+        if (practicePresenter) {
+          send({practice_owner_class: practicePresenter.toString()});
+          deckSources.practicePresenter = true;
+        }
+      }
+      if (deckHookTimer !== null && Object.values(deckSources).every(Boolean)) {
+        clearInterval(deckHookTimer);
+        deckHookTimer = null;
+      }
+    } catch (e) { }
   }
   // 本地结算画面直接接收玩家视角的 bool win。
   var battleEnded = false;
@@ -168,6 +263,9 @@ function installReader(domain, P, ga) {
   if (fn === null) { send({err: "no getter"}); return; }
 
   var stopped = false;
+  refreshDeckHooks();
+  if (!deckSources.random) send({deck_owner_class: null});
+  if (!Object.values(deckSources).every(Boolean)) deckHookTimer = setInterval(refreshDeckHooks, 900);
   var selfRef = null, enemyRef = null, lastEmit = 0, lastIdle = 0;
   var knownVtable = null;   // Mpo 的对象头（类 vtable 指针），hook 时记下
   var idleSince = 0, fallbackAddr = null, fallbackUntil = 0;
@@ -178,7 +276,7 @@ function installReader(domain, P, ga) {
     if (!stopped) recv("field_fallback", receiveFallback);
   }
   recv("field_fallback", receiveFallback);
-  var lastBindAt = 0, lastHandAddr = null, lastHandCount = 0;
+  var lastBindAt = 0;
   var opening = false, allyCards = [], finishRoot = null, confirmedSide = null;
 
   function handKeys(array, count) {
@@ -334,12 +432,12 @@ function installReader(domain, P, ga) {
     lastBindAt = 0;
     queueSample();
   }
-  var handView = null, viewClass = null, viewOffsets = null;
+  var handView = null, viewClass = null, viewOffsets = null, handViewReady = null;
   var publicTokenCards = null, publicAnimationSequence = 0;
   function shownHand() {
     if (!handView || !viewOffsets || opening || battleEnded) return null;
     try {
-      if (!objClass(handView).equals(viewClass)) return null;
+      if (!handViewReady || !handViewReady(handView)) return null;
       var player = handView.add(viewOffsets.player).readPointer();
       if (player.isNull()) return null;
       var list = player.add(viewOffsets.list).readPointer();
@@ -357,7 +455,8 @@ function installReader(domain, P, ga) {
         ids.push(id); uids.push(uid);
       }
       if (version !== list.add(0x1c).readS32() || count !== list.add(0x18).readS32() ||
-          !list.equals(player.add(viewOffsets.list).readPointer())) return null;
+          !list.equals(player.add(viewOffsets.list).readPointer()) ||
+          !player.equals(handView.add(viewOffsets.player).readPointer())) return null;
       return {ids: ids, uids: uids};
     } catch (e) { return null; }
   }
@@ -384,6 +483,12 @@ function installReader(domain, P, ga) {
       var finished = member(k, "<IsFinishedMulligan>k__BackingField");
       var endFlags = ["IsReceivedResponseBattleEnd", "_isRetired", "_isFinishResultCutin"]
         .map(function(name) { return member(k, name); });
+      if (finished >= 0 && endFlags.every(function(value) { return value >= 0; })) {
+        handViewReady = function(view) {
+          return objClass(view).equals(viewClass) && view.add(finished).readU8() === 1 &&
+                 !endFlags.some(function(offset) { return view.add(offset).readU8() !== 0; });
+        };
+      }
       var canRecover = displayRoot >= 0 && finished >= 0 &&
                        endFlags.every(function(value) { return value >= 0; });
       var lastDeckView = null, nextDeckViewHint = 0;
@@ -812,9 +917,15 @@ function installReader(domain, P, ga) {
       var useExternal = externalBoard && !(fallbackAddr === me.toString() && now < fallbackUntil);
       var ready = !opening && (me.add(0x38).readS32() > 0 || confirmedSide !== null);
       var displayed = ready ? shownHand() : null;
-      var externalHand = !displayed && useExternal && ready && confirmedSide !== null &&
-                         me.add(0x98).readU8() === confirmedSide;
       var uids = [];
+      var hand = displayed ? displayed.ids : null;
+      if (!displayed && ready) {
+        try {
+          hand = readArr(handPtr, "hand", uids);
+          if (hand && (hand.length > 10 || hand.some(function(id) { return id < 10000000 || id > 99999999; }) ||
+                       new Set(uids).size !== hand.length || !handPtr.equals(me.add(16).readPointer()))) hand = null;
+        } catch (e) { hand = null; }
+      }
       var info = {
         addr: me.toString(), vt: knownVtable.toString(), handPtr: handPtr.toString(),
         deck: me.add(32).readS32(),
@@ -824,12 +935,11 @@ function installReader(domain, P, ga) {
         pp: me.add(0x34).readS32(),
         maxpp: me.add(0x38).readS32(),
         returnCounts: returnCounts, playedFromHand: playedFromHand,
-        hand: displayed ? displayed.ids : (ready && !externalHand ? readArr(handPtr, "hand", uids) : []),
+        hand: hand,
         // Public opponent cards do not depend on a stable ally-hand animation.
-        publicView: handView && objClass(handView).equals(viewClass) ? handView.toString() : null,
+        publicView: handView ? handView.toString() : null,
         handSource: displayed ? "visible" : "snapshot",
         handUids: displayed ? displayed.uids : uids, handDepartures: handDepartures,
-        externalHand: externalHand,
         fieldPtr: me.add(24).readPointer().toString(),
         field: useExternal ? null : readArr(me.add(24).readPointer(), "field"),
         played: readArr(me.add(112).readPointer(), "cardLog"),
@@ -848,27 +958,12 @@ function installReader(domain, P, ga) {
       }
       info.handReady = ready;
       if (!info.handReady) info.hand = [];
-      if (info.hand === null || !handPtr.equals(me.add(16).readPointer())) return;
       if (typeof info.deck !== "number" || typeof info.life !== "number"
           || typeof info.turn !== "number") return;
       if (info.deck < 0 || info.deck > 999 || info.life < 0 || info.life > 30
-          || info.turn < 0 || info.turn > 60 || info.hand.length > 10) return;
+          || info.turn < 0 || info.turn > 60) return;
       // 换绑后 600ms 内不采样（对象可能还没初始化，读出来是空/垃圾）
       if (now - lastBindAt < 600) return;
-      // 正常思考期间数值可以长期不变，不以静止时长判定对象失效。
-      if (!displayed && info.hand.length === 0 && lastHandAddr === info.addr && lastHandCount > 0) {
-        lastHandCount = 0;
-        return;  // 下一次完整采样仍为空时才发布
-      }
-      // 数据合理性：卡 id 必须是 8 位以上（10000000+），否则说明对象已释放/读错
-      for (var hi = 0; hi < info.hand.length; hi++) {
-        var hv = info.hand[hi];
-        if (!(hv >= 10000000 && hv <= 99999999)) {
-          return;
-        }
-      }
-      lastHandAddr = info.addr;
-      lastHandCount = info.hand.length;
       send(info);
     } catch (e) { send({err: String(e)}); }
   }
@@ -945,6 +1040,7 @@ function installReader(domain, P, ga) {
   rpc.exports = {stop: function() {
     stopped = true;
     try { clearInterval(timer); } catch (e) {}
+    if (deckHookTimer !== null) clearInterval(deckHookTimer);
     try { Interceptor.detachAll(); } catch (e) {}
     selfRef = null; enemyRef = null;
     return true;
@@ -1050,6 +1146,52 @@ def _reconcile_hand(state, sample):
     sample["hand"] = list(visible.values())
     sample["sampleHandUids"] = list(visible)
     state.update(raw=raw, counts=counts)
+
+
+def _short_read_gap(latest, pulse):
+    """A brief rebind can look idle without a mulligan or result signal."""
+    return (latest.get("handReady") and not latest.get("idle")
+            and not (pulse.get("opening") or pulse.get("ended"))
+            and 0 <= (pulse.get("at") or 0) - latest["at"] <= 1500)
+
+
+def _update_hand(confirmed, animation, sample):
+    """Keep the last verified hand if the fallback state temporarily loses it."""
+    if not sample.get("handReady"):
+        confirmed.clear()
+        animation.clear()
+        sample["hand"] = []
+        sample.pop("handUids", None)
+        sample.pop("handDepartures", None)
+        return
+
+    cards = sample.get("hand")
+    uids = sample.get("handUids") or []
+    played = Counter({int(cid): n for cid, n in (sample.get("playedFromHand") or {}).items()})
+    played |= Counter(sample.get("played") or [])
+    returned = Counter({int(cid): n for cid, n in (sample.get("returnCounts") or {}).items()})
+    departures = sample.get("handDepartures") or {}
+    previous = confirmed.get("cards", [])
+    available = (isinstance(cards, list) and len(cards) <= 10
+                 and all(type(cid) is int and 10_000_000 <= cid <= 99_999_999 for cid in cards)
+                 and len(cards) == len(uids) == len(set(uids)))
+    if available and not cards and previous and sample.get("handSource") != "visible":
+        # A server snapshot can show an uninitialized empty list even mid-match.
+        # Accept it if every old card can be accounted for by actual departures.
+        removed = (played - confirmed["played"]) + (returned - confirmed["returned"])
+        departed_uids = {uid for event, uid in departures.items() if event not in confirmed["departures"]}
+        removed |= Counter(cid for uid, cid in zip(confirmed["uids"], previous) if uid in departed_uids)
+        available = not (Counter(previous) - removed)
+    if not available:
+        sample.update(hand=previous, handStale=True, sampleHandUids=confirmed.get("uids", []))
+        sample.pop("handUids", None)
+        sample.pop("handDepartures", None)
+        return
+
+    sample["sampleHandUids"] = list(uids)
+    _reconcile_hand(animation, sample)
+    confirmed.update(cards=sample["hand"], uids=sample["sampleHandUids"],
+                     played=played, returned=returned, departures=set(departures))
 
 
 def _track_deck_moves(state, field, spent, outgoing, gained, now):
@@ -1447,6 +1589,7 @@ def main():
 
         observed_cards = {}
         hand_state = {}
+        confirmed_hand = {}
         script_errors = []
         # 爆牌 / 洗回统计状态
         st = {"deck": None, "hand": 0, "mull": False,
@@ -1458,14 +1601,13 @@ def main():
         deck_at_start = None
         game_deck = None
         game_deck_view = None
+        latest_view = None
+        opening_selection = None
         opponent = battle_stats.OpponentObservation()
         public_hand = opponent_public.PublicHandObservation()
 
-        def accept_game_deck(view, frame):
+        def accept_game_deck(identity, frame):
             nonlocal game_deck, game_deck_view, deck_at_start
-            if not deck_monitor:
-                return False
-            identity = deck_monitor.observe_view(board_handle, view)
             if not identity or identity[2] == 'ended':
                 return False
             if game_deck_view != identity[:2]:
@@ -1473,7 +1615,7 @@ def main():
             if game_deck is not None:
                 return False
             try:
-                game_deck = deck_monitor.take_for_opening(board_handle, identity[0], frame)
+                game_deck = deck_monitor.take_for_opening(board_handle, identity[0], frame, identity=identity)
             except (OSError, ValueError) as exc:
                 print("自动保存构筑卡组失败：", exc, flush=True)
                 return False
@@ -1483,7 +1625,7 @@ def main():
             return False
 
         def on_message(m, d):
-            nonlocal deck_at_start, game_deck, game_deck_view
+            nonlocal deck_at_start, game_deck, game_deck_view, opening_selection, latest_view
             if stopping.is_set() or detached.is_set():
                 return
             if m.get("type") == "error":
@@ -1501,11 +1643,15 @@ def main():
                 public_hand.record(event)
                 return
             if "deck_owner_class" in p:
+                print("卡组读取类：%s" % (p["deck_owner_class"] or "未找到"), flush=True)
                 if deck_monitor:
                     hint = p["deck_owner_class"]
                     deck_monitor.set_owner_class(int(hint, 16) if hint else None)
                 return
             if "deck_presenter" in p:
+                print("匹配页卡组：%s%s" % (p["deck_presenter"],
+                                            "（开局）" if p.get("deck_match_start") else ""),
+                      flush=True)
                 if deck_monitor:
                     presenter = int(p["deck_presenter"], 16)
                     if p.get("deck_match_start"):
@@ -1513,15 +1659,41 @@ def main():
                     else:
                         deck_monitor.note_presenter(presenter)
                 return
+            if "practice_selection" in p:
+                if deck_monitor:
+                    selected = p["practice_selection"]
+                    view = int(selected["view"], 16)
+                    address = int(selected["deck"], 16) if selected.get("deck") else None
+                    deck_monitor.note_practice_selection(board_handle, view, address)
+                return
+            if "practice_owner_class" in p:
+                if deck_monitor:
+                    deck_monitor.set_practice_class(int(p["practice_owner_class"], 16))
+                return
+            if "practice_exit" in p:
+                if deck_monitor:
+                    deck_monitor.clear_practice_selection(int(p["practice_exit"], 16))
+                return
+            if "practice_start" in p:
+                if deck_monitor:
+                    requested = p["practice_start"]
+                    address = int(requested["deck"], 16) if requested.get("deck") else None
+                    linked = deck_monitor.note_practice_start(
+                        board_handle, address, requested["id"], requested["format"])
+                    print("练习卡组：%s" % ("已关联开局请求" if linked else "开局请求的完整牌表未读到"), flush=True)
+                return
             if "deck_view" in p:
                 view = int(p["deck_view"], 16)
-                if game_deck is not None and game_deck_view[0] == view:
-                    return
-                if accept_game_deck(view, {}):
-                    frame = dict(latest) if latest else {"idle": True, "opening": True, "handReady": False}
+                identity = deck_monitor.observe_view(board_handle, view) if deck_monitor else None
+                if accept_game_deck(identity, {}):
+                    if latest and latest_view == identity[:2]:
+                        frame = dict(latest)
+                    else:
+                        frame = {"idle": True, "opening": True, "handReady": False}
                     frame.update(at=p["at"], constructedDeck=game_deck)
                     try:
                         _write_snapshot(frame)
+                        write_state["key"] = None
                     except OSError as exc:
                         print("写入对战卡组失败：", exc, flush=True)
                 return
@@ -1530,12 +1702,17 @@ def main():
                 st.update(deck=None, hand=0, over=0, ret=False, mull=False)
                 observed_cards.clear()
                 hand_state.clear()
+                confirmed_hand.clear()
                 opponent.clear()
                 public_hand.clear()
                 deck_at_start = None
                 latest.clear()
+                latest_view = None
+                opening_selection = None
                 if deck_monitor:
+                    deck_monitor.clear_practice_selection()
                     deck_monitor.note_opening()
+                    opening_selection = deck_monitor.opening_selection()
                     identity = deck_monitor.observe_view(board_handle)
                     if not identity or identity[2] != 'mulligan':
                         deck_monitor.view = None
@@ -1569,23 +1746,39 @@ def main():
             if p.get("rebound"):
                 print("已换绑 Mpo:", p["rebound"], flush=True)
             if p.get("idle"):
+                if _short_read_gap(latest, p):
+                    gap_key = ("gap", latest["at"])
+                    if write_state["key"] != gap_key:
+                        try:
+                            _write_snapshot(dict(latest, handStale=True))
+                            write_state["key"] = gap_key
+                        except OSError as exc:
+                            print("write err", exc, flush=True)
+                    return
                 if p.get("ended"):
                     latest.clear()
+                    latest_view = None
+                    opening_selection = None
                     public_hand.clear()
                     opponent.clear()
                     game_deck = None
                     game_deck_view = None
                 observed_cards.clear()
                 hand_state.clear()
+                confirmed_hand.clear()
                 st.update(deck=None, over=0, ret=False, mull=False)
                 # 空闲心跳证明 agent 正常，避免 watchdog 误判读取器失联。
                 selected = None
                 if deck_monitor:
                     selected = (deck_monitor.opening_selection() if p.get("opening")
                                 else deck_monitor.current_selection())
+                if p.get("opening"):
+                    opening_selection = selected or opening_selection
+                    selected = opening_selection
                 signature = (selected["name"], tuple(selected["cards"])) if selected else None
                 if p.get("opening") and game_deck is None:
-                    accept_game_deck(None, {})
+                    identity = deck_monitor.observe_view(board_handle) if deck_monitor else None
+                    accept_game_deck(identity, {})
                 identity = deck_monitor.observe_view(board_handle) if game_deck is not None else None
                 confirmed = game_deck if identity and identity[2] != 'ended' else None
                 idle_key = ("idle", bool(p.get("ended")), bool(p.get("opening") or confirmed), signature,
@@ -1607,11 +1800,9 @@ def main():
             vt = p.pop("vt", None)
             hand_ptr = p.pop("handPtr", None)
             field_ptr = p.pop("fieldPtr", None)
-            external_hand = p.pop("externalHand", False)
             if p["field"] is None:
                 board = ro.read_board(board_handle, int(p["addr"], 16), int(vt, 16),
-                                      int(hand_ptr, 16), int(field_ptr, 16), p["turn"],
-                                      include_hand=external_hand)
+                                      int(hand_ptr, 16), int(field_ptr, 16), p["turn"])
                 if board is None or board["deck"] != p["deck"] or board["life"] != p["life"]:
                     # 不拼接不同时刻的数据。下一帧从同一个绑定对象取完整快照。
                     script.post({"type": "field_fallback", "addr": p["addr"]})
@@ -1619,11 +1810,15 @@ def main():
                 p.update(board)
             public_view = p.pop("publicView", None)
             view_address = int(public_view, 16) if public_view else None
-            identity = deck_monitor.observe_view(board_handle, view_address) if deck_monitor else None
+            identity = None
+            if deck_monitor:
+                identity = deck_monitor.observe_view(board_handle, view_address)
+                if identity is None and view_address is not None:
+                    identity = deck_monitor.observe_view(board_handle)
             live_view = identity[0] if identity and identity[2] == "active" else None
             if live_view:
                 p["boardAttack"] = read_visible_attack(board_handle, live_view)
-            if live_view and p.get("handSource") != "visible":
+            if live_view and p.get("handReady") and p.get("handSource") != "visible":
                 visible = read_hand_view(board_handle, live_view)
                 if visible is not None:
                     p["handSource"] = "visible"
@@ -1632,20 +1827,29 @@ def main():
             p.update(opponent_public.read_snapshot(board_handle, live_view, public_hand))
             if live_view:
                 if game_deck is None or game_deck_view != identity[:2]:
-                    accept_game_deck(live_view, p)
+                    accept_game_deck(identity, p)
             if game_deck is not None:
                 p["constructedDeck"] = game_deck
+            elif deck_monitor:
+                opening_selection = deck_monitor.opening_selection() or opening_selection
+                if opening_selection is not None:
+                    p["gameSelection"] = opening_selection
             opponent.observe(p)
-            p["sampleHandUids"] = list(p.get("handUids") or [])
-            _reconcile_hand(hand_state, p)
-            _track_deck_cards(observed_cards, p)
-            _track_draw(st, p)
+            _update_hand(confirmed_hand, hand_state, p)
+            if p.get("handStale"):
+                st["deck"] = None
+                for key in ("observedDraws", "deckAdditions", "deckSummons", "redrawFloor",
+                            "overdraw", "overdraw_cards", "returned"):
+                    if key in latest:
+                        p[key] = latest[key]
+            else:
+                _track_deck_cards(observed_cards, p)
+                _track_draw(st, p)
             latest.clear()
             latest.update(p)
+            latest_view = identity[:2] if identity else None
             # 内容无变化时只每 2 秒刷新心跳；有变化立即原子写快照。
-            state_for_key = dict(p)
-            state_for_key.pop("at", None)
-            state_key = json.dumps(state_for_key, sort_keys=True, ensure_ascii=False)
+            state_key = {key: value for key, value in p.items() if key != "at"}
             now_mono = time.monotonic()
             if state_key != write_state["key"] or now_mono - write_state["heartbeat"] >= 2.0:
                 try:
@@ -1655,7 +1859,7 @@ def main():
                 except Exception as e:
                     print("write err", e, flush=True)
                     return
-            hand_key = (p.get("handSource"), tuple(p["hand"]))
+            hand_key = ("recovering" if p.get("handStale") else p.get("handSource"), tuple(p["hand"]))
             if write_state.get("hand_key") != hand_key:
                 print("hand at=%s source=%s ids=%s" % (p["at"], *hand_key), flush=True)
                 write_state["hand_key"] = hand_key

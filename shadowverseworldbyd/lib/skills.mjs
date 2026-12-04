@@ -16,7 +16,7 @@
  * 全局统计表达式、涉及选择/发现/召唤/光环等需要更多上下文的效果。
  */
 
-import { normalizeAbilities } from './rules.mjs'
+import { normalizeAbilities, normalizeTribe } from './rules.mjs'
 import { BATTLE_TIMINGS } from './mechanics.mjs'
 import { findCardById, cardToFollower } from './knowledge.mjs'
 
@@ -263,7 +263,7 @@ function resolvePath(path, filter, filterCount, ctx) {
   }
   if (p === 'me.inplay_self.unit_destroyed_card_list.unit'
       || p === 'me.inplay_self.unit_destroyed_card_list') {
-    return ctx.destroyedCount
+    return self?.__destroyCount || 0
   }
   // 场上己方随从数
   if (p === 'me.inplay_self.unit' || p === 'me.inplay_self') {
@@ -353,10 +353,15 @@ const SKILL_REGISTRY = new Map()
 // 全卡池：给「按条件随机召唤」用
 // ─────────────────────────────────────────────────────────────────────────────
 let CARD_POOL = []
+let cardsByName = new Map()
 
 /** 由 index.js 在加载知识库后灌入：全部卡牌对象数组 */
 export function setCardPool(list) {
   CARD_POOL = Array.isArray(list) ? list : []
+  cardsByName = new Map()
+  for (const card of CARD_POOL) {
+    if (!cardsByName.has(card.name)) cardsByName.set(card.name, card)
+  }
 }
 
 /** 某张卡是否带谢幕曲 */
@@ -461,7 +466,7 @@ function _tribeOf(f) {
   if (f.meta && f.meta.tribe) return f.meta.tribe
   const name = f.name
   if (!name) return undefined
-  const hit = CARD_POOL.find((c) => c.name === name)
+  const hit = cardsByName.get(name)
   return hit ? hit.tribe : undefined
 }
 
@@ -485,13 +490,23 @@ const AURA_BY_ID = {
   '60000040': { maxStar: 3, atk: 1, hp: 1 },
 }
 
+function auraForSkill(id, name, form) {
+  const base = AURA_BY_ID[id]
+  if (!base) return null
+  const text = cardsByName.get(name)?.text
+  const description = (typeof text === 'string' ? text : text?.[
+    ['normal', 'evolve', 'superEvolve'][form]] || text?.evolve || text?.normal) || ''
+  const bonus = description.match(/进入战场时[^。]*?\+(\d+)\s*\/\s*\+(\d+)/)
+  return bonus ? { ...base, atk: Number(bonus[1]), hp: Number(bonus[2]) } : base
+}
+
 export function applyAurasToToken(token, side) {
   const auras = (side && side.auras) || []
   if (!auras.length || !token) return token
-  const tribe = _tribeOf(token)
+  const tribe = normalizeTribe(_tribeOf(token))
   for (const a of auras) {
     if (a.name && token.name !== a.name) continue     // 按具体卡名匹配（僵尸光环）
-    if (a.tribe && a.tribe !== tribe) continue
+    if (a.tribe && normalizeTribe(a.tribe) !== tribe) continue
     if (a.maxStar != null && Number(token.star || 0) > Number(a.maxStar)) continue
     token.attack = (token.attack || 0) + (Number(a.atk) || 0)
     token.health = (token.health || 0) + (Number(a.hp) || 0)
@@ -569,8 +584,12 @@ function summonToBoard(card, selfSide, options, by, round, summoner) {
   return token
 }
 
+function randomValue(rng) {
+  return typeof rng === 'function' ? rng() : rng?.next() ?? Math.random()
+}
+
 function pickRandom(arr, rng) {
-  const r = typeof rng === 'function' ? rng() : Math.random()
+  const r = randomValue(rng)
   return arr[Math.min(arr.length - 1, Math.floor(r * arr.length))]
 }
 
@@ -885,7 +904,6 @@ export function buildSkillHooks(battle, options = {}) {
    */
   const HANDLERS = {}
   let __registeringUid = null
-  let __handlerTotal = 0
   const makeDispatcher = (name) => (ctx) => {
     // 先补注册场上新出现的召唤物（它可能就在本次事件里刚登场）
     try { if (ctx && ctx.state) syncState(ctx.state) } catch (e) { /* 忽略 */ }
@@ -900,7 +918,6 @@ export function buildSkillHooks(battle, options = {}) {
     // 记下这个处理器属于哪个随从，方便后面按"是否还在场上"清理
     fn.__uid = __registeringUid
     HANDLERS[name].push(fn)
-    __handlerTotal += 1
     if (!hooks[name]) hooks[name] = makeDispatcher(name)
   }
 
@@ -970,9 +987,6 @@ export function buildSkillHooks(battle, options = {}) {
         randomBranches.push(byIndex.get(k0))
       }
     }
-    if (randomBranches.length) {
-      follower.__randomBranches = randomBranches
-    }
 
     // 「此效果将进行 N 次」：按**时点**收集放大器的次数。
     // 例：煌击战士·贝鲁 进化形态 repeat(repeat_count=2) 作用于同时点的
@@ -1002,6 +1016,7 @@ export function buildSkillHooks(battle, options = {}) {
       const effect = result.effect
       // 形态标记：注册时全收，触发时按当前形态把关（见 apply 顶部）
       effect.form = formOf(skill)
+      const aura = effect.aura && auraForSkill(effect.aura.baseCardId, follower.name, effect.form)
       /**
        * 谢幕曲（lastWord）在**随从已经被破坏之后**才触发，
        * 所以不能套用「自己必须存活」的前置检查 —— 否则谢幕曲会被整个吞掉（实测踩过）。
@@ -1050,7 +1065,7 @@ export function buildSkillHooks(battle, options = {}) {
             selfSide,
             enemySide,
             // 己方阵亡数：优先用局面级计数，退回随从自己的计数
-            destroyedCount: (selfSide && selfSide.destroyedCount) ?? (follower.__destroyCount || 0),
+            destroyedCount: (selfSide && selfSide.destroyedCount) ?? 0,
             evolvedCount: ((selfSide && selfSide.board) || [])
               .filter((f) => f.alive && f.hp > 0 && f.evolved).length,
             summonedClass: (ctx.summoned && (ctx.summoned.tribe || ctx.summoned.cardClass)) || null,
@@ -1065,28 +1080,10 @@ export function buildSkillHooks(battle, options = {}) {
         }
         switch (effect.action) {
           case 'claim_aura': {
-            /**
-             * 给本方挂一个主战者光环。
-             *
-             * 之前**只有编译没有运行**：claim_aura 编出了 effect.aura，
-             * 但运行期 switch 里没有对应分支 → 僵尸的光环在模拟里完全不存在
-             * （用户反馈：僵尸死了应该上光环，但胜率没体现）。
-             * 现在挂到 side.auras 上，后续进场的随从按条件吃加成。
-             */
-            const aid = String((effect.aura && effect.aura.baseCardId) || '')
-            const st = ctx.state[side === 'player' ? 'player' : 'opponent']
-            if (st && aid) {
-              if (!Array.isArray(st.auras)) st.auras = []
-              const cond = AURA_BY_ID[aid] || { atk: 0, hp: 0 }
-              const key = aid + '|' + JSON.stringify(cond)
-              st.__auraKeys = st.__auraKeys || {}
-              if (!st.__auraKeys[key]) {
-                st.__auraKeys[key] = 1
-                st.auras.push({ tribe: cond.tribe || null,
-                                name: cond.name || null,
-                                maxStar: cond.maxStar == null ? null : cond.maxStar,
-                                atk: cond.atk || 0, hp: cond.hp || 0 })
-              }
+            const id = effect.aura.baseCardId
+            if (selfSide && aura && !selfSide.auras.some((a) => a.baseCardId === id)) {
+              selfSide.auras.push({ ...aura, ...effect.aura, by: self.name })
+              if (typeof ctx.log === 'function') ctx.log({ t: 'aura', side, by: self.name, baseCardId: id })
             }
             break
           }
@@ -1256,10 +1253,9 @@ export function buildSkillHooks(battle, options = {}) {
 
         // random_array：随机选一个分支，并执行该分支的召唤
         if (effect.randomIndex) {
-          const spec = self.__randomBranches && self.__randomBranches[effect.randomIndex.count - 1]
+          const spec = randomBranches[effect.randomIndex.count - 1]
           if (spec && spec.length) {
-            const idx = Math.floor((typeof ctx.rng === 'function' ? ctx.rng() : Math.random())
-              * effect.randomIndex.range)
+            const idx = Math.floor(randomValue(ctx.rng) * effect.randomIndex.range)
             const cardId = spec[Math.min(spec.length - 1, idx)]
             const tokenCard = findCardById(cardId)
             if (tokenCard) {
@@ -1287,17 +1283,6 @@ export function buildSkillHooks(battle, options = {}) {
         if (effect.removeTiming) {
           if (!self.__removedTimings) self.__removedTimings = {}
           self.__removedTimings[effect.removeTiming] = true
-        }
-
-        // claim_aura：把光环挂到己方（已有的不重复挂，对应官方条件 <1）
-        if (effect.aura) {
-          if (!Array.isArray(selfSide.auras)) selfSide.auras = []
-          if (!selfSide.auras.some((a) => a.baseCardId === effect.aura.baseCardId)) {
-            selfSide.auras.push({ ...effect.aura, by: self.name })
-            if (typeof options.log === 'function') {
-              options.log({ t: 'aura', side, by: self.name, baseCardId: effect.aura.baseCardId })
-            }
-          }
         }
 
         // ── attach_skill：如果是「谢幕曲」，不能立刻执行，要**挂到随从身上** ──
@@ -1476,8 +1461,8 @@ export function buildSkillHooks(battle, options = {}) {
           })
           break
         case 'lastWord':
-          on('onDeath', ({ follower: dead, state }) => {
-            if (dead && dead.uid === follower.uid) apply({ state, target: null })
+          on('onDeath', (ctx) => {
+            if (ctx.follower?.uid === follower.uid) apply({ ...ctx, target: null })
           })
           break
         case 'onEvolveOther':
@@ -1510,7 +1495,7 @@ export function buildSkillHooks(battle, options = {}) {
             const n = Math.min(3, pool.length)
             const picked = new Set()
             for (let k = 0; k < n; k += 1) {
-              const idx = Math.floor((typeof ctx.rng === 'function' ? ctx.rng() : Math.random())
+              const idx = Math.floor(randomValue(ctx.rng)
                 * pool.length)
               picked.add(pool[Math.min(pool.length - 1, idx)])
             }
@@ -1559,13 +1544,19 @@ export function buildSkillHooks(battle, options = {}) {
             //    没有 side 字段；用 dead.side 判断会永远不等 → 整个效果静默失效）
             const deadSide = ctx.side || dead.side
             if (deadSide !== side) return           // 只算己方阵亡
-            follower.__destroyCount = (follower.__destroyCount || 0) + 1
-            if (follower.__destroyCount % 2 !== 0) return
+            const owner = byUid.get(follower.uid)?.follower
+            if (!owner?.alive || owner.hp <= 0) return
+            owner.__destroyCount = (owner.__destroyCount || 0) + 1
+            if (effect.aura) {
+              apply(ctx)
+              return
+            }
+            if (owner.__destroyCount % 2 !== 0) return
             const state = ctx.state
             const enemySide = state[side === 'player' ? 'opponent' : 'player']
             const pool = (enemySide.board || []).filter((f) => f.alive && f.hp > 0)
             if (!pool.length) return
-            const rnd = typeof ctx.rng === 'function' ? ctx.rng() : Math.random()
+            const rnd = randomValue(ctx.rng)
             const target = pool[Math.min(pool.length - 1,
               Math.floor(rnd * pool.length))]
             apply({ state, target })
@@ -1612,39 +1603,7 @@ export function buildSkillHooks(battle, options = {}) {
    * 它的谢幕曲永远不会发动 —— 「树海→暗之法则→三张梦魇」
    * 「死亡主持人→尸兵→僵尸→僵尸」这类连锁只能走到第一代。
    */
-  /**
-   * 清理不在当前局面上的随从及其处理器。
-   *
-   * 为什么必须做：toolSimulate 只构建一次 hooks 就跑几千次模拟，
-   * 而每次模拟都会召唤新随从并注册处理器。不清理的话
-   * HANDLERS 会堆到几十万条，事件遍历变成瓶颈（实测 4000 次模拟从 2.5s 涨到 45s+）。
-   */
-  const purgeStale = (state) => {
-    const live = new Set()
-    for (const key of ['player', 'opponent']) {
-      const side = state[key]
-      if (!side || !Array.isArray(side.board)) continue
-      for (const f of side.board) if (f && f.uid != null) live.add(f.uid)
-    }
-    for (const uid of [...byUid.keys()]) {
-      if (!live.has(uid)) byUid.delete(uid)
-    }
-    __handlerTotal = 0
-    for (const name of Object.keys(HANDLERS)) {
-      const list = HANDLERS[name]
-      let keep = list
-      if (list.length > 60) {
-        keep = list.filter((fn) => fn.__uid == null || live.has(fn.__uid))
-      }
-      HANDLERS[name] = keep
-      __handlerTotal += keep.length
-      if (keep.length !== list.length) {
-        // 数组被换掉了，分发器要重新指向新数组
-        hooks[name] = makeDispatcher(name)
-      }
-    }
-  }
-
+  const summonedUids = []
   const syncState = (state) => {
     if (!state) return false
     let added = false
@@ -1654,12 +1613,11 @@ export function buildSkillHooks(battle, options = {}) {
       for (const f of side.board) {
         if (!f || f.uid == null || byUid.has(f.uid)) continue
         byUid.set(f.uid, { side: key, follower: f })
+        summonedUids.push(f.uid)
         added = true
       }
     }
     if (added) registerAll()
-    // 注册表过大时清理不在场上的随从
-    if (added && __handlerTotal > 400) purgeStale(state)
     return added
   }
 
@@ -1704,9 +1662,27 @@ export function buildSkillHooks(battle, options = {}) {
     }
   }
   on('onDeath', __grantHandler)
-  // 置 null：它不属于任何随从，purgeStale 不能清掉它
-  __grantHandler.__uid = null
-
+  const baseHandlers = Object.fromEntries(Object.entries(HANDLERS).map(([name, list]) => [name, list.length]))
+  const baseCompiled = compiled
+  const baseSkipped = skipped.length
+  hooks.beginTrial = (state) => {
+    if (summonedUids.length) {
+      for (const uid of summonedUids) {
+        byUid.delete(uid)
+        registered.delete(uid)
+      }
+      summonedUids.length = 0
+      for (const name of Object.keys(HANDLERS)) HANDLERS[name].length = baseHandlers[name] || 0
+      compiled = baseCompiled
+      skipped.length = baseSkipped
+    }
+    for (const side of ['player', 'opponent']) {
+      for (const follower of state[side].board) {
+        const entry = byUid.get(follower.uid)
+        if (entry) entry.follower = follower
+      }
+    }
+  }
   return { hooks, compiled, skipped }
 }
 

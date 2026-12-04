@@ -39,7 +39,7 @@ const HISTORY_FILE = path.join(DATA_DIR, 'history.json')
 const PLUGIN_VERSION = '0.1.0'
 export const ROUTE_PREFIX = '/shadow/huanjing'
 
-export const name = 'dsh-shadowverse-huanjing'
+export const name = 'shadowverseworldbyd'
 /**
  * 只把 webServer 声明为必需（与 DSH 生态既有插件一致）；
  * 工具服务通过能力探测访问，不写进 inject —— 避免宿主版本缺该服务时整个插件被拒绝加载。
@@ -268,6 +268,8 @@ export function toolSimulate(args = {}) {
     rules: args.rules,
     seed: args.seed,
     hooks: prepared.hooks,
+    budgetMs: args.budgetMs,
+    minSimulations: args.minSimulations,
   })
   return {
     ...result,

@@ -12,7 +12,6 @@
  *
  * 用 readline 逐行处理，进程一直活着，所以每场的成本只剩「纯模拟」。
  */
-import fs from 'node:fs'
 import readline from 'node:readline'
 
 const P = await import('../../lib/index.js')
@@ -36,6 +35,7 @@ rl.on('line', (line) => {
     write({
       ok: true,
       result: {
+        simulations: r.simulations,
         winRate: r.winRatePercent,
         damage: r.damage,
         expected: r.expectedDamage,

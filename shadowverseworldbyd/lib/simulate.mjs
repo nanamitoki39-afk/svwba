@@ -34,7 +34,11 @@ export function suggestSimulationCount(battle, base = 10000) {
 export function runSimulation(input, options = {}) {
   const rules = resolveRules(options.rules)
   const { battle, warnings } = normalizeBattle(input, options)
-  const simulations = Math.max(1, Math.min(1_000_000, Math.trunc(options.simulations ?? 10000)))
+  const requested = Number(options.simulations ?? 10000)
+  const limit = Math.max(1, Math.min(1_000_000, Number.isFinite(requested) ? Math.trunc(requested) : 10000))
+  const budget = Number(options.budgetMs)
+  const timed = Number.isFinite(budget) && budget > 0
+  const minimum = Math.min(limit, Math.max(1, Math.trunc(Number(options.minSimulations)) || 1))
   const seed = options.seed ?? rules.rng.seed
   const rng = new Prng(seed)
 
@@ -50,13 +54,17 @@ export function runSimulation(input, options = {}) {
   const damageSum = { A: 0, B: 0 }
   const survivalSum = { A: 0, B: 0 }
   let sample = null
+  let simulations = 0
 
-  for (let i = 0; i < simulations; i++) {
+  for (; simulations < limit; simulations++) {
+    const i = simulations
+    if (timed && i >= minimum && (i % 16 === 0) && Date.now() - startedAt >= budget) break
     const result = simulateOnce(battle, {
       rules,
       rng,
       hooks: options.hooks,
       withLog: !!options.detail && i === 0,
+      summaryOnly: true,
     })
     if (i === 0 && options.detail) sample = result
 
